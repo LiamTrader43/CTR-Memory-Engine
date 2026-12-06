@@ -2,7 +2,7 @@
 
 **Find where a 3DS game keeps its progress, with nothing else installed.**
 
-CTR Memory Engine looks inside a game running in the [Azahar](https://azahar-emu.org/) emulator and shows its memory by the addresses the 3DS itself uses: the same addresses [3DS Achievements](https://github.com/LiamTrader43/3ds-Achievements) definitions are written with. Search for a value, compare two saves, browse memory, and turn what you find into an achievement, all in one window. It's a memory engine for the 3DS, the way Dolphin Memory Engine is one for GameCube and Wii games.
+CTR Memory Engine looks inside a game running in the [Azahar](https://azahar-emu.org/) emulator and shows its memory by the addresses the 3DS itself uses: the same addresses [3DS Achievements](https://github.com/LiamTrader43/3ds-Achievements) definitions are written with. Search for a value, compare two saves, browse memory, find pointers to values that move, and turn what you find into an achievement, all in one window. It's a memory engine for the 3DS, the way Dolphin Memory Engine is one for GameCube and Wii games.
 
 It only reads the emulator's memory. It never changes the game or your saves.
 
@@ -30,11 +30,19 @@ While CTR Memory Engine is open, it keeps a copy of the game's save every time t
 
 See the memory at any 3DS address. Bytes light up when they change, and the panel on the side shows the values and bits that start at the selected byte, ready to watch.
 
+### Find pointers
+
+<img src="assets/screenshots/find-pointers.png" alt="Find pointers in Mario Kart 7: the address 0x14137414 (Toad Circuit's best Time Trial time), 1 level, offsets up to 0x2000; 4 chains found, listed with where each leads now and the value there, and a row to narrow them down by a new address or a value; the watch list follows two chains, [0x006673C8] + 0x1E70 for the Toad Circuit time and [0x006673C8] + 0x1D64 for the save's SSDC magic" width="100%">
+
+Things a game creates while it runs, like its save data or the current level, can be at another address every time it starts. A pointer chain from the game's static data, such as `[0x006673C8] + 0x1E70`, finds them again wherever they land.
+
+Give Find pointers an address (the link button in the watch list sends one there) and it lists every chain that leads to it. You choose how many pointers a chain may go through and the largest offset to allow. Then restart the game, find the value again, and keep only the chains that still lead to it. Watched chains are followed live, and their definitions lines follow the pointers too (`rc:I:0xX006673c8_0xH001e70...`).
+
 ### Watch list and definitions lines
 
 <img src="assets/screenshots/definitions-line.png" alt="The definitions-line maker for the watched max health address: ID HEART_OF_GOLD, name Heart of Gold, description Have 20 heart containers, 10 points, unlocks when it is at least 320; below it the finished line, HEART_OF_GOLD 0x0058799A 2 >=320 Heart of Gold | Have 20 heart containers. | 10, with a Copy button" width="100%">
 
-The watch list stays at the bottom of the window, whatever you're doing. Values flash when they change, and you can rename entries to keep track of what they are. The **{ }** button turns a watched address into a ready-made line for the game's `definitions.txt`: give it a name, a description, points and the value that unlocks it, then copy it.
+The watch list stays at the bottom of the window, whatever you're doing. Values flash when they change, and you can rename entries to keep track of what they are. The **{ }** button turns a watched address or pointer chain into a ready-made line for the game's `definitions.txt`: give it a name, a description, points and the value that unlocks it, then copy it.
 
 ## Getting started
 
@@ -72,6 +80,13 @@ The built-in **Guide** walks through everything below.
 3. In **Compare saves**, pick the two copies and look at what changed.
 4. **Find in memory** gives the live 3DS address of a changed byte.
 
+**When the address moves**
+
+1. Restart the game and check the watched address still holds the value. If it doesn't, the game puts it somewhere else each time, and you need a pointer.
+2. Press the link button on the address in the watch list, then **Find pointer chains**.
+3. Restart the game, find the value's new address the same way as before, and keep the chains that lead there. Repeat until a few are left.
+4. Watch one of them: the watch list and its definitions line follow the pointers.
+
 **Making it an achievement**
 
 1. Press **{ }** on the address in the watch list and fill in the line.
@@ -80,7 +95,7 @@ The built-in **Guide** walks through everything below.
 
 ## Good to know
 
-- **Some addresses move.** Things the game creates while it runs can land somewhere else every time it starts. Restart the game and check your address still holds the value. The save's copy in memory and the game's static data usually stay put.
+- **Some addresses move.** Things the game creates while it runs can land somewhere else every time it starts. Restart the game and check your address still holds the value, and if it doesn't, use **Find pointers**. Addresses in the game's static data (below `0x08000000`) never move.
 - **Title screens can fool you.** Many games keep a placeholder save in memory before you pick a file, so an achievement can unlock on the title screen. Check there before sharing a line.
 - **Aligned only** is on by default: values almost always sit at an address divisible by their size, and searching only those is faster.
 
@@ -93,10 +108,13 @@ The built-in **Guide** walks through everything below.
 | Can't read Azahar | Windows refused access. Run both programs the same way: neither, or both, as administrator. |
 | No save folder yet | Save once in the game. For a game that saves somewhere unusual, press **Change** and type the folder. |
 | Not in memory (Compare saves) | The game keeps its save in another form in memory, or not at all. Use **Search memory** for that value instead. |
+| No chains lead there (Find pointers) | Try 2 or 3 levels, or a larger offset. If the address is below `0x08000000`, it doesn't need a pointer. |
 
 ## How it works
 
 Azahar keeps a page table for the running game: one pointer into its own memory for every 4 KB page of the 3DS's address space. CTR Memory Engine finds that table by its shape (nothing below `0x00100000`, the game's code at `0x00100000`, its heap at `0x08000000`) and reads every 3DS address through it, so the addresses you see are the ones the 3DS uses, not ones that change every time the emulator starts. The running game's title ID comes from the settings file Azahar writes when a game starts, and the save folder from Azahar's own folders.
+
+Find pointers reads the game's memory once, lists every 4-byte value that points into it, and works backwards from your address: which places hold a value up to the largest offset below it, which hold one below those, and so on. A place in the game's static data ends a chain. Even a big game takes well under a second.
 
 It should also work with the emulators Azahar comes from (Citra, Lime3DS); it's tested with Azahar.
 
@@ -109,7 +127,7 @@ cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
 ```
 
-`build\Release\CTR-Memory-Engine.exe` is the app. `cmecheck.exe` runs the same code from a console (`cmecheck status`, `read`, `scan`, `saves`, `findsave`, `tables`), for testing against a running Azahar.
+`build\Release\CTR-Memory-Engine.exe` is the app. `cmecheck.exe` runs the same code from a console (`cmecheck status`, `read`, `scan`, `pointers`, `saves`, `findsave`, `tables`), for testing against a running Azahar.
 
 ## Credits
 

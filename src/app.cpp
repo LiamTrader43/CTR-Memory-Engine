@@ -196,15 +196,20 @@ void App::Update()
         m_found.clear();
     }
     m_saves.Poll();
+    m_pointers.Poll();
 
-    // Watched values, and when they last changed.
+    // Watched values (following pointer chains), and when they last changed.
     const uint64_t now = Ms();
     if (m_az.State() == AzState::Ready)
         for (Watch &w : m_watches)
         {
+            w.resolved = w.IsChain() ? ResolveChain(m_az, w.Chain(), w.at) : (w.at = w.va, true);
             double v;
-            if (!ReadTyped(m_az, w.va, w.type, v))
+            if (!w.resolved || !ReadTyped(m_az, w.at, w.type, v))
+            {
+                w.haveLast = false;
                 continue;
+            }
             if (w.haveLast && v != w.last)
                 w.changedAt = now;
             w.last = v;
@@ -212,17 +217,25 @@ void App::Update()
         }
 }
 
-void App::AddWatch(uint32_t va, VType type, const std::string &name)
+void App::AddWatch(uint32_t va, VType type, const std::string &name, const std::vector<uint32_t> &offsets)
 {
     for (const Watch &w : m_watches)
-        if (w.va == va && w.type == type)
+        if (w.va == va && w.type == type && w.offsets == offsets)
             return;
     Watch w;
     w.va = va;
+    w.offsets = offsets;
     w.type = type;
-    w.name = name.empty() ? "Value at " + Hex32(va) : name;
+    w.name = !name.empty() ? name : offsets.empty() ? "Value at " + Hex32(va) : "Pointer to the value";
     m_watches.push_back(w);
     SaveWatches();
+}
+
+void App::FindPointersTo(uint32_t va, VType type)
+{
+    snprintf(m_ptrTarget, sizeof(m_ptrTarget), "%08X", va);
+    m_ptrType = static_cast<int>(type);
+    m_page = Page::Pointers;
 }
 
 void App::ShowInMemory(uint32_t va)
@@ -250,11 +263,12 @@ void App::LoadWatches()
         std::string name;
         std::getline(in, name);
         name.erase(0, name.find_first_not_of(" \t"));
-        double a;
-        if (!ParseNumber(addr, a))
+        PointerChain chain;     // "0x00587958", or a chain "0x006673C8>0x1E70"
+        if (!ParseChainToken(addr, chain))
             continue;
         Watch w;
-        w.va = static_cast<uint32_t>(a);
+        w.va = chain.base;
+        w.offsets = chain.offsets;
         w.type = type == "u16" ? VType::U16 : type == "u32" ? VType::U32 : type == "f32" ? VType::F32 : VType::U8;
         w.name = name;
         m_watches.push_back(w);
@@ -269,9 +283,10 @@ void App::SaveWatches()
     const fs::path dir = fs::path(ProgramDir()) / L"watch";
     fs::create_directories(dir, ec);
     std::ofstream f(dir / (Wide(TitleHex(m_title)) + L".txt"));
-    f << "# CTR Memory Engine watch list for " << TitleHex(m_title) << ": address, size, name\n";
+    f << "# CTR Memory Engine watch list for " << TitleHex(m_title)
+      << ": address (or pointer chain base>offset>...), size, name\n";
     for (const Watch &w : m_watches)
-        f << Hex32(w.va) << ' ' << TypeToken(w.type) << ' ' << w.name << '\n';
+        f << ChainToken(w.Chain()) << ' ' << TypeToken(w.type) << ' ' << w.name << '\n';
 }
 
 void App::RunTest()
@@ -281,7 +296,8 @@ void App::RunTest()
     const bool ready = m_az.State() == AzState::Ready && m_az.TitleId() && m_title == m_az.TitleId();
     if (!test.waitForGame)
     {
-        m_page = test.tab == 2 ? Page::Memory : test.tab == 3 ? Page::Saves : test.tab == 4 ? Page::Guide : Page::Search;
+        m_page = test.tab == 2 ? Page::Memory : test.tab == 3 ? Page::Saves : test.tab == 4 ? Page::Guide
+                 : test.tab == 5 ? Page::Pointers : Page::Search;
         m_testFrames++;
         return;
     }
@@ -309,9 +325,16 @@ void App::RunTest()
         }
         if (test.scan)
             m_scan.First(m_az, Ranges(), test.scanType, true, Cmp::Exact, test.scanValue, 0);
-        m_page = test.tab == 2 ? Page::Memory : test.tab == 3 ? Page::Saves : test.tab == 4 ? Page::Guide : Page::Search;
+        if (test.pointers)
+        {
+            FindPointersTo(test.pointers, VType::U8);
+            m_ptrLevels = test.pointerLevels - 1;
+            m_pointers.Start(m_az, test.pointers, test.pointerLevels, 0x2000);
+        }
+        m_page = test.tab == 2 ? Page::Memory : test.tab == 3 ? Page::Saves : test.tab == 4 ? Page::Guide
+                 : test.tab == 5 ? Page::Pointers : Page::Search;
     }
-    if (!m_scan.Busy())
+    if (!m_scan.Busy() && !m_pointers.Busy())
         m_testFrames++;
 }
 
@@ -357,6 +380,7 @@ void App::Frame()
     case Page::Search: SearchPage(); break;
     case Page::Saves: SavesPage(); break;
     case Page::Memory: MemoryPage(); break;
+    case Page::Pointers: PointersPage(); break;
     case Page::Guide: GuidePage(); break;
     }
     ImGui::EndChild();
@@ -457,6 +481,8 @@ void App::Sidebar()
         m_page = Page::Saves;
     if (Ui::NavItem(ICON_CHIP, "Browse memory", m_page == Page::Memory))
         m_page = Page::Memory;
+    if (Ui::NavItem(ICON_LINK, "Find pointers", m_page == Page::Pointers))
+        m_page = Page::Pointers;
     if (Ui::NavItem(ICON_HELP, "Guide", m_page == Page::Guide))
         m_page = Page::Guide;
     ImGui::PopStyleVar();
@@ -1113,6 +1139,218 @@ void App::MemoryPage()
     ImGui::PopStyleColor();
 }
 
+// ------------------------------------------------------------------ Find pointers
+
+namespace
+{
+const uint32_t kOffsetChoices[] = {0x400, 0x1000, 0x2000, 0x4000, 0x10000};
+const char *const kOffsetNames[] = {"0x400", "0x1000", "0x2000", "0x4000", "0x10000"};
+const char *const kLevelNames[] = {"1", "2", "3", "4"};
+} // namespace
+
+void App::PointersPage()
+{
+    Ui::Title(ICON_LINK, "Find pointers",
+              "Things the game creates while it runs can be at another address every time it starts. A chain of "
+              "pointers from the game's static data finds them again, so an achievement keeps working.");
+    ConnectionNotice();
+    const bool ready = m_az.State() == AzState::Ready;
+
+    if (m_pointers.Busy())
+    {
+        Ui::BeginCard("pbusy");
+        Ui::Heading(m_pointers.Stage());
+        ImGui::ProgressBar(m_pointers.Progress(), ImVec2(-1, Em(0.6f)), "");
+        Ui::EndCard();
+        return;
+    }
+
+    Ui::BeginCard("ptarget");
+    Ui::Label("Address", Em(4.8f));
+    ImGui::SetNextItemWidth(Em(7.5f));
+    ImGui::PushFont(Ui::fonts.mono, 0.0f);
+    ImGui::InputTextWithHint("##ptarget", "0871E944", m_ptrTarget, sizeof(m_ptrTarget), ImGuiInputTextFlags_CharsHexadecimal);
+    ImGui::PopFont();
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(Em(13.0f));
+    if (ImGui::BeginCombo("##pickwatch", "From the watch list"))
+    {
+        if (m_watches.empty())
+            ImGui::TextColored(Ui::kDim, "The watch list is empty");
+        for (size_t i = 0; i < m_watches.size(); i++)
+        {
+            const Watch &w = m_watches[i];
+            if (!w.resolved)
+                continue;
+            char label[160];
+            snprintf(label, sizeof(label), "%s  (%s)##pw%zu", w.name.c_str(), Hex32(w.at).c_str(), i);
+            if (ImGui::Selectable(label))
+                FindPointersTo(w.at, w.type);
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(0, Em(1.0f));
+    Ui::Label("Size");
+    ImGui::SetNextItemWidth(Em(6.5f));
+    ImGui::Combo("##ptype", &m_ptrType, kTypeNames, 4);
+
+    Ui::Label("Levels", Em(4.8f));
+    ImGui::SetNextItemWidth(Em(4.5f));
+    ImGui::Combo("##plevels", &m_ptrLevels, kLevelNames, 4);
+    ImGui::SameLine(0, Em(1.0f));
+    Ui::Label("Largest offset");
+    ImGui::SetNextItemWidth(Em(6.5f));
+    ImGui::Combo("##poffset", &m_ptrOffset, kOffsetNames, 5);
+    ImGui::SameLine(0, Em(0.5f));
+    Ui::HelpMarker("Levels: how many pointers a chain may go through. Largest offset: how far past where a pointer "
+                   "points the value may be. More of either finds more chains, but takes longer and finds more that "
+                   "don't last. 2 levels and 0x2000 are a good start.");
+    ImGui::SameLine(0, Em(1.5f));
+    double target = 0;
+    const bool valid = ParseNumber(m_ptrTarget, target, true) && target >= 0x00100000 && target < 0x40000000;
+    ImGui::BeginDisabled(!ready || !valid);
+    if (Ui::PrimaryButton(ICON_LINK "   Find pointer chains"))
+    {
+        m_pointers.Start(m_az, static_cast<uint32_t>(target), m_ptrLevels + 1, kOffsetChoices[m_ptrOffset]);
+        m_ptrNote.clear();
+    }
+    ImGui::EndDisabled();
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    if (!m_pointers.Done())
+    {
+        Ui::BeginCard("phow");
+        Ui::Heading("How it works");
+        Ui::Step(1, "Find the value's address now, with Search memory or with Find in memory in Compare saves. The "
+                    "link button in the watch list brings a watched address here.");
+        Ui::Step(2, "Find pointer chains to it.");
+        Ui::Step(3, "Restart the game (or load another save), find the value's new address the same way, and keep "
+                    "the chains that lead there. Repeat until a few are left.");
+        Ui::Step(4, "Watch one. The watch list follows the chain, and { } makes a definitions line that does too.");
+        Ui::EndCard();
+        return;
+    }
+    if (!m_pointers.Message().empty())
+    {
+        Ui::Notice(ICON_WARN, Ui::kBad, m_pointers.Message().c_str());
+        return;
+    }
+
+    const std::vector<PointerChain> &chains = m_pointers.Results();
+    char summary[160];
+    snprintf(summary, sizeof(summary), "%zu chain%s to %s", chains.size(), chains.size() == 1 ? "" : "s",
+             Hex32(m_pointers.Target()).c_str());
+    Ui::Pill(summary, Ui::kAccent, false);
+    if (m_pointers.Capped())
+    {
+        ImGui::SameLine(0, Em(1.0f));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(Ui::kDim, "(the first %zu: narrow them down, or use fewer levels)", PointerScanner::kMostResults);
+    }
+    if (!m_ptrNote.empty())
+    {
+        ImGui::SameLine(0, Em(1.0f));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(Ui::kGood, ICON_CHECK "  %s", m_ptrNote.c_str());
+    }
+    ImGui::Dummy(ImVec2(0, Em(0.2f)));
+    if (chains.empty())
+    {
+        Ui::Notice(ICON_INFO, Ui::kWarn,
+                   "No chains lead there. Try more levels or a larger offset. A value in the game's static data "
+                   "(below 0x08000000) doesn't need one: its address doesn't move.");
+        return;
+    }
+
+    // Narrowing down, on one line so the chains keep the room.
+    Ui::BeginCard("pnarrow");
+    ImGui::AlignTextToFramePadding();
+    Ui::Heading("Narrow down");
+    ImGui::SameLine(0, Em(0.4f));
+    Ui::HelpMarker("Restart the game (or load another save), find the value again, then keep the chains that still "
+                   "lead to its new address, or that read its value. Repeat until a few are left.");
+    ImGui::SameLine(0, Em(1.2f));
+    ImGui::SetNextItemWidth(Em(7.0f));
+    ImGui::PushFont(Ui::fonts.mono, 0.0f);
+    ImGui::InputTextWithHint("##pnew", "new address", m_ptrNewAddress, sizeof(m_ptrNewAddress), ImGuiInputTextFlags_CharsHexadecimal);
+    ImGui::PopFont();
+    ImGui::SameLine();
+    double newAddress = 0;
+    ImGui::BeginDisabled(!ready || !ParseNumber(m_ptrNewAddress, newAddress, true));
+    if (ImGui::Button("Keep those leading here"))
+    {
+        const size_t before = chains.size();
+        const size_t left = m_pointers.KeepLeadingTo(m_az, static_cast<uint32_t>(newAddress));
+        m_ptrNote = std::to_string(before - left) + " dropped, " + std::to_string(left) + " left";
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine(0, Em(1.2f));
+    Ui::Label("or");
+    ImGui::SetNextItemWidth(Em(6.0f));
+    ImGui::InputTextWithHint("##pvalue", "value", m_ptrValue, sizeof(m_ptrValue));
+    ImGui::SameLine();
+    double value = 0;
+    ImGui::BeginDisabled(!ready || !ParseNumber(m_ptrValue, value));
+    char keepLabel[64];
+    snprintf(keepLabel, sizeof(keepLabel), "Keep those reading it (%s)", kTypeNames[m_ptrType]);
+    if (ImGui::Button(keepLabel))
+    {
+        const size_t before = chains.size();
+        const size_t left = m_pointers.KeepReading(m_az, kTypes[m_ptrType], value);
+        m_ptrNote = std::to_string(before - left) + " dropped, " + std::to_string(left) + " left";
+    }
+    ImGui::EndDisabled();
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    const VType t = kTypes[m_ptrType];
+    if (ImGui::BeginTable("chains", 4,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH |
+                              ImGuiTableFlags_PadOuterX,
+                          ImVec2(0, TableHeight(6))))
+    {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Pointer chain", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Leads to now", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Em(2.4f));
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(chains.size()));
+        while (clip.Step())
+            for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++)
+            {
+                const PointerChain &c = chains[i];
+                ImGui::PushID(i);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                Ui::TextMono(FormatChain(c).c_str());
+                uint32_t at = 0;
+                const bool ok = ResolveChain(m_az, c, at);
+                ImGui::TableSetColumnIndex(1);
+                if (ok)
+                {
+                    const ImVec4 colour = at == m_pointers.Target() ? Ui::kText : Ui::kWarn;
+                    Ui::TextMono(Hex32(at).c_str(), &colour);
+                    if (at != m_pointers.Target() && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("This chain leads somewhere else now.");
+                }
+                else
+                    ImGui::TextColored(Ui::kDim, "broken");
+                ImGui::TableSetColumnIndex(2);
+                double v = 0;
+                if (ok && ReadTyped(m_az, at, t, v))
+                    Ui::TextMono(FormatValue(t, v).c_str());
+                ImGui::TableSetColumnIndex(3);
+                if (Ui::IconButton("w", ICON_EYE, "Add this chain to the watch list"))
+                    AddWatch(c.base, t, "", c.offsets);
+                ImGui::PopID();
+            }
+        ImGui::EndTable();
+    }
+}
+
 // ------------------------------------------------------------------ Guide
 
 void App::GuidePage()
@@ -1150,6 +1388,17 @@ void App::GuidePage()
     Ui::Step(2, "Do the thing, then save again.");
     Ui::Step(3, "In Compare saves, pick the two copies. The bytes that changed show where the game records it.");
     Ui::Step(4, "Find in memory gives that byte's 3DS address, which changes as you play, not only when you save.");
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    Ui::BeginCard("moves");
+    Ui::Heading(ICON_LINK "   When the address moves");
+    Ui::Hint("Things the game creates while it runs can be somewhere else after a restart. Check by restarting the "
+             "game: if your address no longer holds the value, find a pointer to it.");
+    Ui::Step(1, "Press the link button on the address in the watch list, then Find pointer chains.");
+    Ui::Step(2, "Restart the game, find the value's new address again, and keep the chains that lead there.");
+    Ui::Step(3, "Watch a chain that's left. Its { } line follows the pointers, so the achievement finds the value "
+                "wherever the game puts it.");
     Ui::EndCard();
     ImGui::Dummy(ImVec2(0, Em(0.3f)));
 
@@ -1203,11 +1452,11 @@ void App::WatchPanel()
     {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, Em(7.5f));
+        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, Em(12.5f));
         ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, Em(4.5f));
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
-        ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
+        ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, Em(6.5f));
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Em(9.3f));
         ImGui::TableHeadersRow();
         for (int i = 0; i < static_cast<int>(m_watches.size()); i++)
         {
@@ -1231,7 +1480,15 @@ void App::WatchPanel()
                 SaveWatches();
             ImGui::TableSetColumnIndex(1);
             ImGui::AlignTextToFramePadding();
-            Ui::TextMono(Hex32(w.va).c_str());
+            if (w.IsChain())
+            {
+                Ui::TextMono(FormatChain(w.Chain()).c_str(), &Ui::kAccent);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("A pointer chain: it finds the value wherever the game puts it.\nNow at %s",
+                                      w.resolved ? Hex32(w.at).c_str() : "(a pointer on the way can't be read)");
+            }
+            else
+                Ui::TextMono(Hex32(w.va).c_str());
             ImGui::TableSetColumnIndex(2);
             ImGui::AlignTextToFramePadding();
             ImGui::TextColored(Ui::kDim, "%s", VTypeName(w.type));
@@ -1253,7 +1510,12 @@ void App::WatchPanel()
                 OpenLine(i);
             ImGui::SameLine();
             if (Ui::IconButton("m", ICON_CHIP, "Show in Browse memory"))
-                ShowInMemory(w.va);
+                ShowInMemory(w.resolved ? w.at : w.va);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!w.resolved);
+            if (Ui::IconButton("p", ICON_LINK, "Find pointers to it, so it can be found after the game restarts"))
+                FindPointersTo(w.at, w.type);
+            ImGui::EndDisabled();
             ImGui::SameLine();
             if (Ui::IconButton("r", ICON_TRASH, "Remove from the watch list"))
                 remove = i;
@@ -1365,7 +1627,8 @@ void App::LinePopup()
     ImGui::SameLine();
     ImGui::TextUnformatted("Make a definitions line");
     ImGui::PopFont();
-    ImGui::TextColored(Ui::kDim, "%s  \xC2\xB7  %s at %s", w.name.c_str(), VTypeName(w.type), Hex32(w.va).c_str());
+    ImGui::TextColored(Ui::kDim, "%s  \xC2\xB7  %s at %s", w.name.c_str(), VTypeName(w.type),
+                       w.IsChain() ? FormatChain(w.Chain()).c_str() : Hex32(w.va).c_str());
     ImGui::Dummy(ImVec2(0, Em(0.3f)));
 
     if (ImGui::BeginTable("lineform", 2))
@@ -1414,9 +1677,13 @@ void App::LinePopup()
         problem = "Give it an ID.";
     else
     {
-        char b[600];
-        snprintf(b, sizeof(b), "%s %s %d %s%.0f %s | %s | %d", m_lineId, Hex32(w.va).c_str(), VSize(w.type),
-                 m_lineCmp == 1 ? ">=" : "", value, m_lineName[0] ? m_lineName : m_lineId, m_lineDesc, m_linePoints);
+        char b[700];
+        if (w.IsChain())    // a condition line: rc:I:<base>_..._<size><last offset><compare><value>
+            snprintf(b, sizeof(b), "%s rc:%s%s%.0f %s | %s | %d", m_lineId, ChainCondition(w.Chain(), w.type).c_str(),
+                     m_lineCmp == 1 ? ">=" : "=", value, m_lineName[0] ? m_lineName : m_lineId, m_lineDesc, m_linePoints);
+        else
+            snprintf(b, sizeof(b), "%s %s %d %s%.0f %s | %s | %d", m_lineId, Hex32(w.va).c_str(), VSize(w.type),
+                     m_lineCmp == 1 ? ">=" : "", value, m_lineName[0] ? m_lineName : m_lineId, m_lineDesc, m_linePoints);
         line = b;
     }
     ImGui::Dummy(ImVec2(0, Em(0.4f)));

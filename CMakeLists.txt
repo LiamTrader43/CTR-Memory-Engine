@@ -15,7 +15,7 @@ target_include_directories(imgui PUBLIC ${IMGUI_DIR})
 target_compile_definitions(imgui PUBLIC UNICODE _UNICODE)
 
 # The part that reads the emulator, shared by the app and the command-line check.
-add_library(engine_core STATIC src/azahar.cpp src/scanner.cpp src/saves.cpp src/memsearch.cpp)
+add_library(engine_core STATIC src/azahar.cpp src/scanner.cpp src/saves.cpp src/memsearch.cpp src/pointers.cpp)
 target_include_directories(engine_core PUBLIC src)
 target_compile_definitions(engine_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 

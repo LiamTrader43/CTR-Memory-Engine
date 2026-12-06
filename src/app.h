@@ -1,8 +1,10 @@
 // The app: a header with the connection, a side bar with the ways to find an address (Search
-// memory, Compare saves, Browse memory, Guide), and the watch list under them, always in view.
+// memory, Compare saves, Browse memory, Find pointers, Guide), and the watch list under them,
+// always in view.
 #pragma once
 #include "azahar.h"
 #include "memsearch.h"
+#include "pointers.h"
 #include "saves.h"
 #include "scanner.h"
 #include "util.h"
@@ -15,11 +17,17 @@
 struct Watch
 {
     std::string name;
-    uint32_t va = 0;
+    uint32_t va = 0;                    // the address, or a pointer chain's base
+    std::vector<uint32_t> offsets;      // a pointer chain's offsets (empty: a plain address)
     VType type = VType::U8;
+    uint32_t at = 0;                    // where it is now (a chain's end)
+    bool resolved = false;
     double last = 0;
     bool haveLast = false;
     uint64_t changedAt = 0;
+
+    bool IsChain() const { return !offsets.empty(); }
+    PointerChain Chain() const { return PointerChain{va, offsets}; }
 };
 
 enum class Page
@@ -27,6 +35,7 @@ enum class Page
     Search,
     Saves,
     Memory,
+    Pointers,
     Guide,
 };
 
@@ -34,7 +43,7 @@ enum class Page
 struct TestPlan
 {
     bool active = false;
-    int tab = 0;                        // 0 Search, 1 Search (the watch list is always shown), 2 Memory, 3 Saves, 4 Guide
+    int tab = 0;                        // 0 Search, 1 Search (the watch list is always shown), 2 Memory, 3 Saves, 4 Guide, 5 Pointers
     uint32_t memory = 0;                // an address to show in Browse memory
     bool scan = false;                  // run a first scan for scanValue
     VType scanType = VType::U32;
@@ -45,6 +54,8 @@ struct TestPlan
     bool lineAtLeast = false;
     int line = -1;                      // open the line maker for this watch
     int find = -1;                      // Compare saves: find this offset of the newer copy in memory
+    uint32_t pointers = 0;              // Find pointers: scan for chains to this address
+    int pointerLevels = 2;
     bool waitForGame = true;            // false: take the shot without a game (the empty states)
 };
 
@@ -68,6 +79,7 @@ private:
     void SearchPage();
     void SavesPage();
     void MemoryPage();
+    void PointersPage();
     void GuidePage();
     void WatchPanel();
     void AddPopup();
@@ -75,16 +87,18 @@ private:
     void ConnectionNotice();
 
     void OpenLine(int watch);
-    void AddWatch(uint32_t va, VType type, const std::string &name);
+    void AddWatch(uint32_t va, VType type, const std::string &name, const std::vector<uint32_t> &offsets = {});
     void LoadWatches();
     void SaveWatches();
     void ShowInMemory(uint32_t va);
+    void FindPointersTo(uint32_t va, VType type);
     std::vector<ScanRange> Ranges() const;
     std::string GameName() const;
 
     Azahar m_az;
     Scanner m_scan;
     SaveWatcher m_saves;
+    PointerScanner m_pointers;
     uint64_t m_title = ~0ull;
     Page m_page = Page::Search;
     float m_watchHeight = 0;            // the watch list's height (0 = not set yet)
@@ -119,6 +133,14 @@ private:
     bool m_editFolder = false;
     std::map<uint32_t, SaveInMemory> m_found;   // file offset -> where it is in memory
     int m_foundFile = -1, m_foundVer = -1;
+
+    // Find pointers
+    char m_ptrTarget[32] = "";
+    int m_ptrLevels = 1;                // index: 1 to 4 levels
+    int m_ptrOffset = 2;                // index into the largest-offset choices
+    int m_ptrType = 0;                  // the value's size (for showing it, and watching a chain)
+    char m_ptrNewAddress[32] = "", m_ptrValue[32] = "";
+    std::string m_ptrNote;              // what the last narrowing did
 
     // The definitions-line maker
     bool m_lineOpen = false;

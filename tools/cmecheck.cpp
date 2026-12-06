@@ -5,8 +5,10 @@
 //   cmecheck saves                      the game's save folder and its files
 //   cmecheck findsave <file> <offset>   where that save file's byte at <offset> is in memory
 //   cmecheck dump <address> <bytes> <file>, cmecheck tables (every candidate page table)
+//   cmecheck pointers <address> [levels] [largest offset]   pointer chains from static data to an address
 #include "azahar.h"
 #include "memsearch.h"
+#include "pointers.h"
 #include "saves.h"
 #include "scanner.h"
 #include "util.h"
@@ -69,6 +71,37 @@ int main(int argc, char **argv)
                 bytes += r.size;
             printf("  %-36s %6.2f MB mapped in %zu runs\n", names[i], bytes / 1048576.0, runs.size());
         }
+    }
+    else if (cmd == "pointers" && argc >= 3)
+    {
+        const uint32_t target = Number(argv[2]);
+        const int levels = argc >= 4 ? static_cast<int>(Number(argv[3])) : 2;
+        const uint32_t maxOffset = argc >= 5 ? Number(argv[4]) : 0x2000;
+        PointerScanner ps;
+        const DWORD start = GetTickCount();
+        ps.Start(az, target, levels, maxOffset);
+        while (ps.Busy())
+        {
+            Sleep(20);
+            ps.Poll();
+        }
+        printf("pointers to %s (%d levels, offsets up to 0x%X): %zu chains%s in %lu ms %s\n", Hex32(target).c_str(), levels,
+               maxOffset, ps.Results().size(), ps.Capped() ? " (capped)" : "", GetTickCount() - start, ps.Message().c_str());
+        for (size_t i = 0; i < ps.Results().size() && i < 15; i++)
+        {
+            uint32_t now = 0;
+            const bool ok = ResolveChain(az, ps.Results()[i], now);
+            printf("  %-40s -> %s%s   %s\n", FormatChain(ps.Results()[i]).c_str(), ok ? Hex32(now).c_str() : "?",
+                   ok && now == target ? "" : " (DIFFERENT)", ChainCondition(ps.Results()[i], VType::U8).c_str());
+        }
+        // The narrowing filters: the target's own value keeps every chain, another address none.
+        uint8_t value = 0;
+        az.Read(target, &value, 1);
+        const size_t all = ps.Results().size();
+        const size_t reading = ps.KeepReading(az, VType::U8, value);
+        const size_t elsewhere = ps.KeepLeadingTo(az, target + 4);
+        printf("filters: %zu of %zu kept reading %u; %zu kept leading to %s\n", reading, all, value, elsewhere,
+               Hex32(target + 4).c_str());
     }
     else if (cmd == "tables")
     {

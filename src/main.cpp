@@ -159,6 +159,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
                 app.test.waitForGame = false;
             else if (a == L"--find")
                 app.test.find = static_cast<int>(num(next()));
+            else if (a == L"--pointers")
+                app.test.pointers = num(next());
+            else if (a == L"--levels")
+                app.test.pointerLevels = static_cast<int>(num(next()));
             else if (a == L"--line")
                 app.test.line = static_cast<int>(num(next()));
             else if (a == L"--memory")

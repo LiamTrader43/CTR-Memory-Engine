@@ -25,6 +25,7 @@
 #define ICON_DOWN    "\xEE\x9C\x8D"   // U+E70D
 #define ICON_REFRESH "\xEE\x9C\xAC"   // U+E72C
 #define ICON_EDIT    "\xEE\x9C\x8F"   // U+E70F
+#define ICON_LINK    "\xEE\x9C\x9B"   // U+E71B
 
 namespace Ui
 {
