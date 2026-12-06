@@ -116,4 +116,8 @@ cmake --build build --config Release
 - [Dear ImGui](https://github.com/ocornut/imgui) by Omar Cornut (MIT, see `third_party/imgui/LICENSE.txt`) for the interface
 - [Dolphin Memory Engine](https://github.com/aldelaro5/dolphin-memory-engine), the GameCube and Wii tool this one is named after
 
+## License
+
+GPLv3; see [LICENSE](LICENSE). Dear ImGui, in `third_party/imgui`, keeps its own MIT license.
+
 CTR Memory Engine is an unofficial fan project, not affiliated with Nintendo or the Azahar project. Nintendo 3DS is a trademark of Nintendo.
