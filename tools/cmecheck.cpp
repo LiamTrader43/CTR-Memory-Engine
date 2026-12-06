@@ -1,0 +1,175 @@
+// cmecheck: the engine's core from a console, for checking it against a running Azahar.
+//   cmecheck status                     the emulator, the game, how much of its memory is mapped
+//   cmecheck read <address> [bytes]     a hex dump at a 3DS address
+//   cmecheck scan <u8|u16|u32> <value>  a first scan for a value (code, heap and linear memory)
+//   cmecheck saves                      the game's save folder and its files
+//   cmecheck findsave <file> <offset>   where that save file's byte at <offset> is in memory
+//   cmecheck dump <address> <bytes> <file>, cmecheck tables (every candidate page table)
+#include "azahar.h"
+#include "memsearch.h"
+#include "saves.h"
+#include "scanner.h"
+#include "util.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+
+namespace
+{
+const std::vector<ScanRange> kRanges = {{0x00100000, 0x10000000}, {0x14000000, 0x1C000000}, {0x30000000, 0x40000000}};
+
+bool WaitReady(Azahar &az, int seconds)
+{
+    for (int i = 0; i < seconds * 20; i++)
+    {
+        az.Update();
+        if (az.State() == AzState::Ready && az.TitleId())
+            return true;
+        Sleep(50);
+    }
+    return az.State() == AzState::Ready;
+}
+
+uint32_t Number(const char *s)
+{
+    double v = 0;
+    ParseNumber(s, v, false);
+    return static_cast<uint32_t>(v);
+}
+} // namespace
+
+int main(int argc, char **argv)
+{
+    if (argc < 2)
+    {
+        puts("usage: cmecheck status | read <address> [bytes] | scan <u8|u16|u32> <value> | saves | findsave <file> <offset>");
+        return 2;
+    }
+    const std::string cmd = argv[1];
+    Azahar az;
+    const bool ready = WaitReady(az, 30);
+    printf("state: %s\n", az.StatusText().c_str());
+    printf("pid %u, title %s, window \"%s\"\n", az.Pid(), TitleHex(az.TitleId()).c_str(), az.WindowTitle().c_str());
+    printf("user folder: %s\n", Utf8(az.UserDir()).c_str());
+    if (!ready)
+        return 1;
+
+    if (cmd == "status")
+    {
+        const char *names[] = {"code/static 0x00100000-0x08000000", "heap 0x08000000-0x10000000", "other 0x10000000-0x14000000",
+                               "linear 0x14000000-0x1C000000", "other 0x1C000000-0x30000000", "linear 0x30000000-0x40000000"};
+        const uint32_t bounds[] = {0x00100000, 0x08000000, 0x10000000, 0x14000000, 0x1C000000, 0x30000000, 0x40000000};
+        for (int i = 0; i < 6; i++)
+        {
+            uint64_t bytes = 0;
+            const auto runs = az.Runs(bounds[i], bounds[i + 1]);
+            for (const MemRun &r : runs)
+                bytes += r.size;
+            printf("  %-36s %6.2f MB mapped in %zu runs\n", names[i], bytes / 1048576.0, runs.size());
+        }
+    }
+    else if (cmd == "tables")
+    {
+        // Every candidate page table: how much each maps, and whether it agrees with the one in use.
+        std::vector<uint64_t> used, t;
+        az.ReadTableAt(az.TableAddress(), used);
+        for (uint64_t c : az.Candidates())
+        {
+            az.ReadTableAt(c, t);
+            int mapped = 0, same = 0, heap = 0, linear = 0;
+            for (uint32_t i = 0; i < Azahar::kPages; i++)
+            {
+                mapped += t[i] != 0;
+                same += t[i] != 0 && t[i] == used[i];
+                heap += t[i] != 0 && i >= 0x8000 && i < 0x10000;
+                linear += t[i] != 0 && i >= 0x14000 && i < 0x1C000;
+            }
+            printf("  table at %016llX%s: %d pages mapped (heap %d, linear %d), %d the same as the one in use; code %016llX\n",
+                   static_cast<unsigned long long>(c), c == az.TableAddress() ? " (in use)" : "", mapped, heap, linear, same,
+                   static_cast<unsigned long long>(t[0x100]));
+        }
+    }
+    else if (cmd == "read" && argc >= 3)
+    {
+        const uint32_t va = Number(argv[2]);
+        const uint32_t n = argc >= 4 ? Number(argv[3]) : 64;
+        std::vector<uint8_t> b(n), ok;
+        az.ReadRange(va, n, b.data(), &ok);
+        for (uint32_t i = 0; i < n; i += 16)
+        {
+            printf("%08X ", va + i);
+            for (uint32_t j = i; j < i + 16 && j < n; j++)
+                printf(" %02X", b[j]);
+            printf("\n");
+        }
+    }
+    else if (cmd == "dump" && argc >= 5)
+    {
+        const uint32_t va = Number(argv[2]);
+        const uint32_t n = Number(argv[3]);
+        std::vector<uint8_t> b(n);
+        const size_t got = az.ReadRange(va, n, b.data(), nullptr);
+        std::ofstream(argv[4], std::ios::binary).write(reinterpret_cast<const char *>(b.data()), n);
+        printf("dumped %u bytes (%zu readable) from %s\n", n, got, Hex32(va).c_str());
+    }
+    else if (cmd == "scan" && argc >= 4)
+    {
+        const std::string t = argv[2];
+        const VType type = t == "u32" ? VType::U32 : t == "u16" ? VType::U16 : VType::U8;
+        Scanner scan;
+        const DWORD start = GetTickCount();
+        scan.First(az, kRanges, type, true, Cmp::Exact, Number(argv[3]), 0);
+        while (scan.Busy())
+        {
+            Sleep(20);
+            scan.Poll();
+        }
+        printf("first scan: %llu found in %lu ms%s\n", static_cast<unsigned long long>(scan.Count()), GetTickCount() - start,
+               scan.Message().c_str());
+        for (size_t i = 0; i < scan.Listed().size() && i < 20; i++)
+            printf("  %s\n", Hex32(scan.Listed()[i]).c_str());
+        // A next scan for "unchanged", to exercise it.
+        const DWORD start2 = GetTickCount();
+        scan.Next(az, Cmp::Unchanged, 0, 0);
+        while (scan.Busy())
+        {
+            Sleep(20);
+            scan.Poll();
+        }
+        printf("next scan (unchanged): %llu left in %lu ms\n", static_cast<unsigned long long>(scan.Count()), GetTickCount() - start2);
+    }
+    else if (cmd == "saves")
+    {
+        SaveWatcher saves;
+        saves.SetGame(az.TitleId(), az.UserDir());
+        printf("save folder: %s %s\n", Utf8(saves.Folder()).c_str(), saves.Message().c_str());
+        Sleep(1100);
+        saves.Poll();
+        for (const SaveFileHistory &f : saves.Files())
+            printf("  %s: %zu copies, last %zu bytes\n", Utf8(f.rel).c_str(), f.versions.size(),
+                   f.versions.empty() ? 0 : f.versions.back().data.size());
+    }
+    else if (cmd == "findsave" && argc >= 4)
+    {
+        std::ifstream f(argv[2], std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const uint32_t off = Number(argv[3]);
+        const DWORD start = GetTickCount();
+        const SaveInMemory found = FindSaveOffset(az, kRanges, data, off);
+        printf("%s (%lu ms)\n", found.how.c_str(), GetTickCount() - start);
+        for (uint32_t va : found.addresses)
+        {
+            uint8_t live = 0;
+            az.Read(va, &live, 1);
+            printf("  offset 0x%X -> %s, now %u (file has %u)\n", off, Hex32(va).c_str(), live, off < data.size() ? data[off] : 0);
+        }
+    }
+    else
+    {
+        puts("unknown command");
+        return 2;
+    }
+    return 0;
+}
