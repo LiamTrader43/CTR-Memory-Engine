@@ -173,7 +173,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
             {
                 const uint32_t va = num(next());
                 app.test.watches.push_back({va, TypeArg(next())});
+                app.test.watchNames.resize(app.test.watches.size());
             }
+            else if (a == L"--wname" && !app.test.watchNames.empty())
+                app.test.watchNames.back() = Utf8(next());
+            else if (a == L"--lineid")
+                app.test.lineId = Utf8(next());
+            else if (a == L"--linename")
+                app.test.lineName = Utf8(next());
+            else if (a == L"--linedesc")
+                app.test.lineDesc = Utf8(next());
+            else if (a == L"--linevalue")
+                app.test.lineValue = Utf8(next());
+            else if (a == L"--lineatleast")
+                app.test.lineAtLeast = true;
         }
         LocalFree(argv);
         app.test.active = !shot.empty();

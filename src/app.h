@@ -40,6 +40,9 @@ struct TestPlan
     VType scanType = VType::U32;
     double scanValue = 0;
     std::vector<std::pair<uint32_t, VType>> watches;
+    std::vector<std::string> watchNames;          // --wname: the name of the watch before it
+    std::string lineId, lineName, lineDesc, lineValue;   // fill the line maker in
+    bool lineAtLeast = false;
     int line = -1;                      // open the line maker for this watch
     int find = -1;                      // Compare saves: find this offset of the newer copy in memory
     bool waitForGame = true;            // false: take the shot without a game (the empty states)

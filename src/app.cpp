@@ -290,12 +290,23 @@ void App::RunTest()
     if (!m_testStarted)
     {
         m_testStarted = true;
-        for (const auto &[va, type] : test.watches)
-            AddWatch(va, type, "");
+        for (size_t i = 0; i < test.watches.size(); i++)
+            AddWatch(test.watches[i].first, test.watches[i].second, i < test.watchNames.size() ? test.watchNames[i] : "");
         if (test.memory)
             ShowInMemory(test.memory);
         if (test.line >= 0 && test.line < static_cast<int>(m_watches.size()))
+        {
             OpenLine(test.line);
+            if (!test.lineId.empty())
+                snprintf(m_lineId, sizeof(m_lineId), "%s", test.lineId.c_str());
+            if (!test.lineName.empty())
+                snprintf(m_lineName, sizeof(m_lineName), "%s", test.lineName.c_str());
+            if (!test.lineDesc.empty())
+                snprintf(m_lineDesc, sizeof(m_lineDesc), "%s", test.lineDesc.c_str());
+            if (!test.lineValue.empty())
+                snprintf(m_lineValue, sizeof(m_lineValue), "%s", test.lineValue.c_str());
+            m_lineCmp = test.lineAtLeast ? 1 : 0;
+        }
         if (test.scan)
             m_scan.First(m_az, Ranges(), test.scanType, true, Cmp::Exact, test.scanValue, 0);
         m_page = test.tab == 2 ? Page::Memory : test.tab == 3 ? Page::Saves : test.tab == 4 ? Page::Guide : Page::Search;
