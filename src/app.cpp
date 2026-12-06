@@ -1,5 +1,5 @@
 #include "app.h"
-#include "util.h"
+#include "ui.h"
 
 #include "imgui.h"
 
@@ -12,20 +12,16 @@
 #include <sstream>
 
 namespace fs = std::filesystem;
+using Ui::Em;
 
 namespace
 {
-const ImVec4 kGood(0.45f, 0.85f, 0.45f, 1.0f);
-const ImVec4 kWarn(0.95f, 0.75f, 0.30f, 1.0f);
-const ImVec4 kBad(0.95f, 0.45f, 0.40f, 1.0f);
-const ImVec4 kFlash(1.0f, 0.85f, 0.25f, 1.0f);
-const ImVec4 kDim(0.6f, 0.6f, 0.65f, 1.0f);
-
 const VType kTypes[] = {VType::U8, VType::U16, VType::U32, VType::F32};
 const char *const kTypeNames[] = {"1 byte", "2 bytes", "4 bytes", "Float"};
 const Cmp kFirstCmps[] = {Cmp::Exact, Cmp::Unknown, Cmp::Greater, Cmp::Less, Cmp::Between};
 const Cmp kNextCmps[] = {Cmp::Exact,       Cmp::Changed,     Cmp::Unchanged, Cmp::Increased, Cmp::Decreased,
                          Cmp::IncreasedBy, Cmp::DecreasedBy, Cmp::Greater,   Cmp::Less,      Cmp::Between};
+constexpr uint64_t kFlashMs = 1500;     // how long a change stays lit
 
 bool NeedsA(Cmp c)
 {
@@ -45,31 +41,7 @@ const char *TypeToken(VType t)
     return "u8";
 }
 
-int TypeIndex(VType t)
-{
-    for (int i = 0; i < 4; i++)
-        if (kTypes[i] == t)
-            return i;
-    return 0;
-}
-
 uint64_t Ms() { return GetTickCount64(); }
-
-// A label before the next widget (ImGui puts them after). Call it before SetNextItemWidth.
-void Label(const char *text)
-{
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(text);
-    ImGui::SameLine();
-}
-
-// The same for the line maker's form: the widgets start in one column.
-void FormLabel(const char *text)
-{
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(text);
-    ImGui::SameLine(170);
-}
 
 bool ReadTyped(const Azahar &az, uint32_t va, VType t, double &out)
 {
@@ -96,7 +68,7 @@ std::string HexOf(VType t, double v)
     return b;
 }
 
-// "Bit 3 on, bit 0 off" for a byte that went from a to b.
+// "bit 3 on, bit 0 off" for a byte that went from a to b.
 std::string BitChanges(int a, int b)
 {
     if (a < 0 || b < 0)
@@ -131,7 +103,55 @@ std::string IdFrom(const std::string &name)
         id.pop_back();
     return id.empty() ? "MY_ACHIEVEMENT" : id;
 }
+
+// The text colour of a value that changed `ago` ms ago: gold, fading back to normal.
+ImVec4 FlashColour(uint64_t changedAt, uint64_t now)
+{
+    if (changedAt == 0 || now - changedAt >= kFlashMs)
+        return Ui::kText;
+    const float t = static_cast<float>(now - changedAt) / kFlashMs;
+    const ImVec4 a = Ui::kChanged, b = Ui::kText;
+    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, 1.0f);
+}
+
+float Flash(uint64_t changedAt, uint64_t now)
+{
+    return changedAt == 0 || now - changedAt >= kFlashMs ? 0.0f : 1.0f - static_cast<float>(now - changedAt) / kFlashMs;
+}
+
+// A long path shortened from the left so its end shows.
+std::string ShortPath(const std::string &path, size_t most)
+{
+    return path.size() <= most ? path : "..." + path.substr(path.size() - most);
+}
+
+// The two "value" boxes a comparison needs (none, one, or "from ... to ...").
+void ValueInputs(Cmp c, char *a, size_t aSize, char *b, size_t bSize)
+{
+    if (NeedsA(c))
+    {
+        ImGui::SameLine(0, Em(1.0f));
+        Ui::Label(c == Cmp::Between ? "From" : c == Cmp::IncreasedBy || c == Cmp::DecreasedBy ? "By" : "Value");
+        ImGui::SetNextItemWidth(Em(7.5f));
+        ImGui::InputText("##a", a, aSize);
+    }
+    if (c == Cmp::Between)
+    {
+        ImGui::SameLine();
+        Ui::Label("to");
+        ImGui::SetNextItemWidth(Em(7.5f));
+        ImGui::InputText("##b", b, bSize);
+    }
+}
+
+// A table that fills what's left of the page, but never less than `least` lines tall.
+float TableHeight(float leastLines)
+{
+    return std::max(ImGui::GetContentRegionAvail().y, ImGui::GetFrameHeightWithSpacing() * leastLines);
+}
 } // namespace
+
+// ------------------------------------------------------------------ the game and its watch list
 
 std::vector<ScanRange> App::Ranges() const
 {
@@ -149,6 +169,14 @@ std::vector<ScanRange> App::Ranges() const
     if (m_rangeLinear)
         r.push_back({0x30000000, 0x40000000});
     return r;
+}
+
+// The game's name from the emulator window's title ("Azahar 2124.1 | Ocarina of Time 3D").
+std::string App::GameName() const
+{
+    const std::string t = m_az.WindowTitle();
+    const size_t bar = t.rfind(" | ");
+    return bar == std::string::npos ? std::string() : t.substr(bar + 3);
 }
 
 void App::Update()
@@ -169,7 +197,7 @@ void App::Update()
     }
     m_saves.Poll();
 
-    // Watch values, and when they last changed.
+    // Watched values, and when they last changed.
     const uint64_t now = Ms();
     if (m_az.State() == AzState::Ready)
         for (Watch &w : m_watches)
@@ -182,245 +210,6 @@ void App::Update()
             w.last = v;
             w.haveLast = true;
         }
-}
-
-void App::RunTest()
-{
-    if (!test.active || m_az.State() != AzState::Ready || !m_az.TitleId() || m_title != m_az.TitleId())
-        return;
-    if (!m_testStarted)
-    {
-        m_testStarted = true;
-        for (const auto &[va, type] : test.watches)
-            AddWatch(va, type, "");
-        if (test.memory)
-            ShowInMemory(test.memory);
-        if (test.line >= 0 && test.line < static_cast<int>(m_watches.size()))
-            OpenLine(test.line);
-        if (test.scan)
-            m_scan.First(m_az, Ranges(), test.scanType, true, Cmp::Exact, test.scanValue, 0);
-        m_requestTab = test.tab;
-    }
-    if (!m_scan.Busy())
-        m_testFrames++;
-}
-
-void App::Frame()
-{
-    Update();
-    RunTest();
-    const ImGuiViewport *vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->WorkPos);
-    ImGui::SetNextWindowSize(vp->WorkSize);
-    ImGui::Begin("CTR Memory Engine", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoBringToFrontOnFocus);
-    StatusBar();
-    ImGui::Separator();
-    if (ImGui::BeginTabBar("tabs"))
-    {
-        const char *const names[] = {"Search", "Watch list", "Memory", "Save files", "Help"};
-        for (int i = 0; i < 5; i++)
-        {
-            if (!ImGui::BeginTabItem(names[i], nullptr, m_requestTab == i ? ImGuiTabItemFlags_SetSelected : 0))
-                continue;
-            switch (i)
-            {
-            case 0: SearchTab(); break;
-            case 1: WatchTab(); break;
-            case 2: MemoryTab(); break;
-            case 3: SavesTab(); break;
-            case 4: HelpTab(); break;
-            }
-            ImGui::EndTabItem();
-        }
-        m_requestTab = -1;
-        ImGui::EndTabBar();
-    }
-    LinePopup();
-    ImGui::End();
-}
-
-void App::StatusBar()
-{
-    const AzState s = m_az.State();
-    const ImVec4 colour = s == AzState::Ready ? kGood : s == AzState::Searching || s == AzState::NoGame ? kWarn : kBad;
-    ImGui::TextColored(colour, "%s", s == AzState::Ready ? "Connected" : s == AzState::Searching ? "Looking" : "Not connected");
-    ImGui::SameLine();
-    ImGui::TextUnformatted(m_az.StatusText().c_str());
-    if (m_az.Pid())
-    {
-        std::string game = m_az.WindowTitle();
-        if (m_az.TitleId())
-            game += (game.empty() ? "" : "  ") + std::string("(title ID ") + TitleHex(m_az.TitleId()) + ")";
-        ImGui::TextColored(kDim, "%s", game.empty() ? "Game: unknown" : game.c_str());
-    }
-}
-
-void App::SearchTab()
-{
-    const bool ready = m_az.State() == AzState::Ready;
-    if (m_scan.Busy())
-    {
-        ImGui::TextUnformatted("Searching...");
-        ImGui::ProgressBar(m_scan.Progress(), ImVec2(-1, 0));
-        return;
-    }
-
-    auto valueInputs = [&](Cmp c) {
-        if (NeedsA(c))
-        {
-            Label(c == Cmp::Between ? "From" : "Value");
-            ImGui::SetNextItemWidth(160);
-            ImGui::InputText("##a", m_valueA, sizeof(m_valueA));
-        }
-        if (c == Cmp::Between)
-        {
-            ImGui::SameLine();
-            Label("to");
-            ImGui::SetNextItemWidth(160);
-            ImGui::InputText("##b", m_valueB, sizeof(m_valueB));
-        }
-    };
-    auto parseValues = [&](Cmp c, double &a, double &b) {
-        a = b = 0;
-        if (NeedsA(c) && !ParseNumber(m_valueA, a))
-        {
-            m_searchError = "Type a number (like 5, or 0x1F for hex).";
-            return false;
-        }
-        if (c == Cmp::Between && !ParseNumber(m_valueB, b))
-        {
-            m_searchError = "Type the second number too.";
-            return false;
-        }
-        m_searchError.clear();
-        return true;
-    };
-
-    if (!m_scan.Started())
-    {
-        ImGui::TextWrapped("Look for a number the game keeps: lives, coins, a counter. Search for its value now, change it "
-                           "in the game, then search again for the new value until only a few addresses are left. For "
-                           "something you can't see, start with \"Unknown\" and then use Changed / Unchanged.");
-        ImGui::Spacing();
-        Label("Value size");
-        ImGui::SetNextItemWidth(160);
-        ImGui::Combo("##size", &m_type, kTypeNames, 4);
-        ImGui::SameLine();
-        ImGui::Checkbox("Aligned only (faster; almost every value is)", &m_aligned);
-        ImGui::TextUnformatted("Where to look:");
-        ImGui::Checkbox("Code and static data", &m_rangeCode);
-        ImGui::SameLine();
-        ImGui::Checkbox("Heap", &m_rangeHeap);
-        ImGui::SameLine();
-        ImGui::Checkbox("Linear memory", &m_rangeLinear);
-        ImGui::SameLine();
-        ImGui::Checkbox("Other", &m_rangeOther);
-        const char *names[5];
-        for (int i = 0; i < 5; i++)
-            names[i] = CmpName(kFirstCmps[i]);
-        Label("Search for");
-        ImGui::SetNextItemWidth(220);
-        ImGui::Combo("##first", &m_firstCmp, names, 5);
-        valueInputs(kFirstCmps[m_firstCmp]);
-        ImGui::BeginDisabled(!ready);
-        if (ImGui::Button("First scan"))
-        {
-            double a, b;
-            if (parseValues(kFirstCmps[m_firstCmp], a, b))
-                m_scan.First(m_az, Ranges(), kTypes[m_type], m_aligned, kFirstCmps[m_firstCmp], a, b);
-        }
-        ImGui::EndDisabled();
-        if (!ready)
-            ImGui::TextColored(kWarn, "Start a game in Azahar first.");
-    }
-    else
-    {
-        ImGui::Text("Scan %d: %llu address%s left (%s values).", m_scan.Round(), static_cast<unsigned long long>(m_scan.Count()),
-                    m_scan.Count() == 1 ? "" : "es", VTypeName(m_scan.Type()));
-        const char *names[10];
-        for (int i = 0; i < 10; i++)
-            names[i] = CmpName(kNextCmps[i]);
-        Label("Keep the ones that");
-        ImGui::SetNextItemWidth(220);
-        ImGui::Combo("##next", &m_nextCmp, names, 10);
-        valueInputs(kNextCmps[m_nextCmp]);
-        ImGui::BeginDisabled(!ready);
-        if (ImGui::Button("Next scan"))
-        {
-            double a, b;
-            if (parseValues(kNextCmps[m_nextCmp], a, b))
-                m_scan.Next(m_az, kNextCmps[m_nextCmp], a, b);
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Start over"))
-            m_scan.Reset();
-        ImGui::TextColored(kDim, "\"Changed\" etc. compare with the last scan. Change the value in the game between scans.");
-    }
-    if (!m_searchError.empty())
-        ImGui::TextColored(kBad, "%s", m_searchError.c_str());
-    if (!m_scan.Message().empty())
-        ImGui::TextColored(kBad, "%s", m_scan.Message().c_str());
-
-    if (!m_scan.Started())
-        return;
-    ImGui::Separator();
-    if (m_scan.Listed().empty() && m_scan.Count() > 0)
-    {
-        ImGui::TextWrapped("Too many to list (%llu). Change the value in the game and scan again to narrow them down.",
-                           static_cast<unsigned long long>(m_scan.Count()));
-        return;
-    }
-    const VType t = m_scan.Type();
-    if (ImGui::BeginTable("results", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV,
-                          ImVec2(0, ImGui::GetContentRegionAvail().y)))
-    {
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 120);
-        ImGui::TableSetupColumn("Now", ImGuiTableColumnFlags_WidthFixed, 140);
-        ImGui::TableSetupColumn("At the last scan", ImGuiTableColumnFlags_WidthFixed, 140);
-        ImGui::TableSetupColumn("Hex now", ImGuiTableColumnFlags_WidthFixed, 120);
-        ImGui::TableSetupColumn("");
-        ImGui::TableHeadersRow();
-        ImGuiListClipper clip;
-        clip.Begin(static_cast<int>(m_scan.Listed().size()));
-        while (clip.Step())
-            for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++)
-            {
-                const uint32_t va = m_scan.Listed()[i];
-                ImGui::PushID(i);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                if (mono)
-                    ImGui::PushFont(mono, 0.0f);
-                ImGui::TextUnformatted(Hex32(va).c_str());
-                if (mono)
-                    ImGui::PopFont();
-                double now = 0, last = 0;
-                const bool haveNow = ReadTyped(m_az, va, t, now);
-                const bool haveLast = m_scan.LastValue(va, last);
-                ImGui::TableSetColumnIndex(1);
-                if (haveNow)
-                    ImGui::TextColored(haveLast && now != last ? kFlash : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s",
-                                       FormatValue(t, now).c_str());
-                else
-                    ImGui::TextColored(kDim, "unreadable");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::TextUnformatted(haveLast ? FormatValue(t, last).c_str() : "");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::TextUnformatted(haveNow ? HexOf(t, now).c_str() : "");
-                ImGui::TableSetColumnIndex(4);
-                if (ImGui::SmallButton("Watch"))
-                    AddWatch(va, t, "");
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Memory"))
-                    ShowInMemory(va);
-                ImGui::PopID();
-            }
-        ImGui::EndTable();
-    }
 }
 
 void App::AddWatch(uint32_t va, VType type, const std::string &name)
@@ -441,7 +230,7 @@ void App::ShowInMemory(uint32_t va)
     m_viewAddr = va & ~0xFu;
     snprintf(m_viewText, sizeof(m_viewText), "%08X", m_viewAddr);
     m_selected = static_cast<int>(va - m_viewAddr);
-    m_requestTab = 2;
+    m_page = Page::Memory;
 }
 
 void App::LoadWatches()
@@ -485,84 +274,977 @@ void App::SaveWatches()
         f << Hex32(w.va) << ' ' << TypeToken(w.type) << ' ' << w.name << '\n';
 }
 
-void App::WatchTab()
+void App::RunTest()
 {
-    ImGui::TextWrapped("Addresses you're keeping an eye on. Values that just changed light up. Use \"Line\" to turn one "
-                       "into a line for the game's definitions.txt. The list is kept per game.");
-    Label("Address");
-    ImGui::SetNextItemWidth(130);
-    ImGui::InputText("##addaddress", m_addAddress, sizeof(m_addAddress), ImGuiInputTextFlags_CharsHexadecimal);
-    ImGui::SameLine();
-    Label("Size");
-    ImGui::SetNextItemWidth(110);
-    ImGui::Combo("##addtype", &m_addType, kTypeNames, 4);
-    ImGui::SameLine();
-    Label("Name");
-    ImGui::SetNextItemWidth(220);
-    ImGui::InputText("##addname", m_addName, sizeof(m_addName));
-    ImGui::SameLine();
-    if (ImGui::Button("Add"))
+    if (!test.active)
+        return;
+    const bool ready = m_az.State() == AzState::Ready && m_az.TitleId() && m_title == m_az.TitleId();
+    if (!test.waitForGame)
     {
-        double a;
-        if (ParseNumber(m_addAddress, a, true))
+        m_page = test.tab == 2 ? Page::Memory : test.tab == 3 ? Page::Saves : test.tab == 4 ? Page::Guide : Page::Search;
+        m_testFrames++;
+        return;
+    }
+    if (!ready)
+        return;
+    if (!m_testStarted)
+    {
+        m_testStarted = true;
+        for (const auto &[va, type] : test.watches)
+            AddWatch(va, type, "");
+        if (test.memory)
+            ShowInMemory(test.memory);
+        if (test.line >= 0 && test.line < static_cast<int>(m_watches.size()))
+            OpenLine(test.line);
+        if (test.scan)
+            m_scan.First(m_az, Ranges(), test.scanType, true, Cmp::Exact, test.scanValue, 0);
+        m_page = test.tab == 2 ? Page::Memory : test.tab == 3 ? Page::Saves : test.tab == 4 ? Page::Guide : Page::Search;
+    }
+    if (!m_scan.Busy())
+        m_testFrames++;
+}
+
+// ------------------------------------------------------------------ the frame
+
+void App::Frame()
+{
+    Update();
+    RunTest();
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+    ImGui::Begin("CTR Memory Engine", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar |
+                     ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(2);
+
+    Header();
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Ui::kSidebar);
+    ImGui::BeginChild("sidebar", ImVec2(Em(12.5f), 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+    Sidebar();
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+    ImGui::SameLine(0, 0);
+
+    // The page, then a bar to drag, then the watch list.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Em(1.2f), Em(0.9f)));
+    ImGui::BeginChild("content", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar();
+    const float avail = ImGui::GetContentRegionAvail().y;
+    const float bar = Em(0.9f);
+    if (m_watchHeight <= 0)
+        m_watchHeight = avail * 0.34f;
+    m_watchHeight = std::clamp(m_watchHeight, Em(7.0f), std::max(Em(7.0f), avail - Em(12.0f)));
+
+    ImGui::BeginChild("page", ImVec2(0, avail - m_watchHeight - bar));
+    switch (m_page)
+    {
+    case Page::Search: SearchPage(); break;
+    case Page::Saves: SavesPage(); break;
+    case Page::Memory: MemoryPage(); break;
+    case Page::Guide: GuidePage(); break;
+    }
+    ImGui::EndChild();
+
+    ImGui::InvisibleButton("drag", ImVec2(-1, bar));
+    const bool dragging = ImGui::IsItemActive(), hovered = ImGui::IsItemHovered();
+    if (dragging)
+        m_watchHeight -= ImGui::GetIO().MouseDelta.y;
+    if (dragging || hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    {
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        const float y = (a.y + b.y) * 0.5f;
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(a.x, y), ImVec2(b.x, y),
+                                            Ui::Col(dragging || hovered ? Ui::kAccent : Ui::kLine), dragging ? 2.0f : 1.0f);
+    }
+
+    ImGui::BeginChild("watch", ImVec2(0, 0));
+    WatchPanel();
+    ImGui::EndChild();
+    ImGui::EndChild();
+
+    LinePopup();
+    ImGui::End();
+}
+
+void App::Header()
+{
+    const float h = Em(3.0f);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Ui::kSidebar);
+    ImGui::BeginChild("header", ImVec2(0, h), 0, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetWindowPos();
+    const float w = ImGui::GetWindowWidth();
+    dl->AddLine(ImVec2(p.x, p.y + h - 1), ImVec2(p.x + w, p.y + h - 1), Ui::Col(Ui::kLine));
+
+    // Logo and name.
+    const float s = Em(1.75f);
+    const ImVec2 logo(p.x + Em(1.0f), p.y + (h - s) * 0.5f);
+    dl->AddRectFilled(logo, ImVec2(logo.x + s, logo.y + s), Ui::Col(Ui::kAccent), Em(0.45f));
+    const ImVec2 iconSize = ImGui::CalcTextSize(ICON_CHIP);
+    dl->AddText(ImVec2(logo.x + (s - iconSize.x) * 0.5f, logo.y + (s - iconSize.y) * 0.5f), Ui::Col(Ui::kAccentText), ICON_CHIP);
+    ImGui::PushFont(Ui::fonts.bold, Ui::kBodySize * 1.15f);
+    dl->AddText(ImVec2(logo.x + s + Em(0.6f), p.y + (h - ImGui::GetFontSize()) * 0.5f), Ui::Col(Ui::kText), "CTR Memory Engine");
+    ImGui::PopFont();
+
+    // The connection, from the right: title ID, game, state.
+    const AzState st = m_az.State();
+    const char *state = "";
+    ImVec4 colour = Ui::kBad;
+    switch (st)
+    {
+    case AzState::Ready: state = "Connected"; colour = Ui::kGood; break;
+    case AzState::Searching: state = "Finding the game's memory"; colour = Ui::kAccent; break;
+    case AzState::NoGame: state = "Start a game in Azahar"; colour = Ui::kWarn; break;
+    case AzState::NoEmulator: state = "Azahar isn't running"; colour = Ui::kBad; break;
+    case AzState::CantOpen: state = "Can't read Azahar"; colour = Ui::kBad; break;
+    }
+    const float y = p.y + (h - ImGui::GetFontSize()) * 0.5f;
+    float x = p.x + w - Em(1.2f);
+    if (m_az.TitleId())
+    {
+        const std::string id = TitleHex(m_az.TitleId());
+        ImGui::PushFont(Ui::fonts.mono, 0.0f);
+        const float tw = ImGui::CalcTextSize(id.c_str()).x;
+        x -= tw;
+        dl->AddText(ImVec2(x, y + 1), Ui::Col(Ui::kDim), id.c_str());
+        ImGui::PopFont();
+        x -= Em(1.0f);
+    }
+    const std::string game = GameName();
+    if (!game.empty() && st != AzState::NoEmulator)
+    {
+        const std::string text = std::string(ICON_GAME "  ") + game;
+        ImGui::PushFont(Ui::fonts.bold, 0.0f);
+        const float gw = ImGui::CalcTextSize(text.c_str()).x;
+        x -= gw;
+        dl->AddText(ImVec2(x, y), Ui::Col(Ui::kText), text.c_str());
+        ImGui::PopFont();
+        x -= Em(1.0f);
+    }
+    const float pillW = ImGui::CalcTextSize(state).x + Em(0.7f) * 2 + Em(0.9f);
+    ImGui::SetCursorScreenPos(ImVec2(x - pillW, p.y + (h - ImGui::GetFontSize() - Em(0.5f)) * 0.5f));
+    Ui::Pill(state, colour, true);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", m_az.StatusText().c_str());
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+void App::Sidebar()
+{
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, Em(0.25f)));
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+    if (Ui::NavItem(ICON_SEARCH, "Search memory", m_page == Page::Search))
+        m_page = Page::Search;
+    if (Ui::NavItem(ICON_SAVE, "Compare saves", m_page == Page::Saves))
+        m_page = Page::Saves;
+    if (Ui::NavItem(ICON_CHIP, "Browse memory", m_page == Page::Memory))
+        m_page = Page::Memory;
+    if (Ui::NavItem(ICON_HELP, "Guide", m_page == Page::Guide))
+        m_page = Page::Guide;
+    ImGui::PopStyleVar();
+
+    // At the bottom: what the tool does and doesn't do.
+    const float bottom = ImGui::GetWindowHeight() - Em(5.2f);
+    if (ImGui::GetCursorPosY() < bottom)
+        ImGui::SetCursorPosY(bottom);
+    ImGui::PushTextWrapPos(ImGui::GetWindowWidth() - Em(0.9f));
+    ImGui::TextColored(Ui::kDim, "Reads a game running in Azahar. Never changes it.");
+    ImGui::PopTextWrapPos();
+    ImGui::TextColored(ImVec4(0.40f, 0.43f, 0.50f, 1.0f), "Version 0.1.0");
+}
+
+void App::ConnectionNotice()
+{
+    switch (m_az.State())
+    {
+    case AzState::Ready: return;
+    case AzState::Searching:
+        Ui::Notice(ICON_REFRESH, Ui::kAccent, "Finding the game's memory. This takes a moment after a game starts.");
+        break;
+    case AzState::NoGame: Ui::Notice(ICON_GAME, Ui::kWarn, "Azahar is running. Start a game in it and this connects by itself."); break;
+    case AzState::NoEmulator:
+        Ui::Notice(ICON_WARN, Ui::kWarn, "Azahar isn't running. Start it and load your game; this connects by itself.");
+        break;
+    case AzState::CantOpen:
+        Ui::Notice(ICON_WARN, Ui::kBad,
+                   "Windows wouldn't let this read Azahar. Run both the same way: neither, or both as administrator.");
+        break;
+    }
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+}
+
+// ------------------------------------------------------------------ Search memory
+
+void App::SearchPage()
+{
+    Ui::Title(ICON_SEARCH, "Search memory",
+              "Find a number the game keeps, like lives, coins or a counter: search for it, change it in the game, "
+              "and search again until only a few addresses are left.");
+    ConnectionNotice();
+    const bool ready = m_az.State() == AzState::Ready;
+
+    if (m_scan.Busy())
+    {
+        Ui::BeginCard("busy");
+        Ui::Heading("Searching...");
+        ImGui::ProgressBar(m_scan.Progress(), ImVec2(-1, Em(0.6f)), "");
+        Ui::EndCard();
+        return;
+    }
+
+    auto parse = [&](Cmp c, double &a, double &b) {
+        a = b = 0;
+        if (NeedsA(c) && !ParseNumber(m_valueA, a))
         {
-            AddWatch(static_cast<uint32_t>(a), kTypes[m_addType], m_addName);
-            m_addAddress[0] = m_addName[0] = '\0';
+            m_searchError = "Type a number, like 5, or 0x1F for hex.";
+            return false;
+        }
+        if (c == Cmp::Between && !ParseNumber(m_valueB, b))
+        {
+            m_searchError = "Type the second number too.";
+            return false;
+        }
+        m_searchError.clear();
+        return true;
+    };
+
+    Ui::BeginCard("query");
+    if (!m_scan.Started())
+    {
+        const char *names[5];
+        for (int i = 0; i < 5; i++)
+            names[i] = CmpName(kFirstCmps[i]);
+        Ui::Label("Find");
+        ImGui::SetNextItemWidth(Em(13.0f));
+        ImGui::Combo("##first", &m_firstCmp, names, 5);
+        ImGui::SameLine(0, Em(1.0f));
+        Ui::Label("Size");
+        ImGui::SetNextItemWidth(Em(6.5f));
+        ImGui::Combo("##size", &m_type, kTypeNames, 4);
+        ValueInputs(kFirstCmps[m_firstCmp], m_valueA, sizeof(m_valueA), m_valueB, sizeof(m_valueB));
+        ImGui::SameLine(0, Em(1.0f));
+        ImGui::BeginDisabled(!ready);
+        if (Ui::PrimaryButton(ICON_SEARCH "   First scan"))
+        {
+            double a, b;
+            if (parse(kFirstCmps[m_firstCmp], a, b))
+                m_scan.First(m_az, Ranges(), kTypes[m_type], m_aligned, kFirstCmps[m_firstCmp], a, b);
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Dummy(ImVec2(0, Em(0.1f)));
+        Ui::Label("Look in");
+        Ui::Toggle("Code and static data", &m_rangeCode);
+        ImGui::SameLine(0, Em(0.4f));
+        Ui::Toggle("Heap", &m_rangeHeap);
+        ImGui::SameLine(0, Em(0.4f));
+        Ui::Toggle("Linear memory", &m_rangeLinear);
+        ImGui::SameLine(0, Em(0.4f));
+        Ui::Toggle("Other", &m_rangeOther);
+        ImGui::SameLine(0, Em(0.5f));
+        Ui::HelpMarker("Code and static data (from 0x00100000): the game's program and its fixed variables; values here "
+                       "stay put. Heap (0x08000000) and linear memory (0x14000000, 0x30000000): memory the game asks "
+                       "for while it runs; most game data is here. Other: shared and system memory.");
+        ImGui::SameLine(0, Em(2.0f));
+        Ui::Toggle("Aligned only", &m_aligned);
+        ImGui::SameLine(0, Em(0.5f));
+        Ui::HelpMarker("Values almost always sit at an address divisible by their size. Turn this off to also find the "
+                       "rare ones that don't; scans take longer and find more.");
+    }
+    else
+    {
+        char status[96];
+        snprintf(status, sizeof(status), "Scan %d  \xC2\xB7  %llu left  \xC2\xB7  %s", m_scan.Round(),
+                 static_cast<unsigned long long>(m_scan.Count()), VTypeName(m_scan.Type()));
+        Ui::Pill(status, Ui::kAccent, false);
+        ImGui::Dummy(ImVec2(0, Em(0.1f)));
+        const char *names[10];
+        for (int i = 0; i < 10; i++)
+            names[i] = CmpName(kNextCmps[i]);
+        Ui::Label("Keep the ones that");
+        ImGui::SetNextItemWidth(Em(11.0f));
+        ImGui::Combo("##next", &m_nextCmp, names, 10);
+        ValueInputs(kNextCmps[m_nextCmp], m_valueA, sizeof(m_valueA), m_valueB, sizeof(m_valueB));
+        ImGui::SameLine(0, Em(1.0f));
+        ImGui::BeginDisabled(!ready);
+        if (Ui::PrimaryButton(ICON_SEARCH "   Next scan"))
+        {
+            double a, b;
+            if (parse(kNextCmps[m_nextCmp], a, b))
+                m_scan.Next(m_az, kNextCmps[m_nextCmp], a, b);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button(ICON_REFRESH "   Start over"))
+            m_scan.Reset();
+        Ui::Hint("Change the value in the game between scans. \"Changed\", \"Went up\" and the others compare with "
+                 "the last scan.");
+    }
+    if (!m_searchError.empty())
+        ImGui::TextColored(Ui::kBad, ICON_WARN "  %s", m_searchError.c_str());
+    if (!m_scan.Message().empty())
+        ImGui::TextColored(Ui::kBad, ICON_WARN "  %s", m_scan.Message().c_str());
+    Ui::EndCard();
+
+    if (!m_scan.Started())
+        return;
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+    if (m_scan.Count() == 0)
+    {
+        Ui::Notice(ICON_INFO, Ui::kWarn, "Nothing is left. Start over and try another size, or \"Unknown\".");
+        return;
+    }
+    if (m_scan.Listed().empty())
+    {
+        char text[200];
+        snprintf(text, sizeof(text), "%llu addresses match: too many to list. Change the value in the game and scan "
+                 "again to narrow them down.", static_cast<unsigned long long>(m_scan.Count()));
+        Ui::Notice(ICON_INFO, Ui::kAccent, text);
+        return;
+    }
+
+    const VType t = m_scan.Type();
+    if (ImGui::BeginTable("results", 5,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH |
+                              ImGuiTableFlags_PadOuterX,
+                          ImVec2(0, TableHeight(6))))
+    {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
+        ImGui::TableSetupColumn("Value now", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
+        ImGui::TableSetupColumn("At the last scan", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
+        ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(m_scan.Listed().size()));
+        while (clip.Step())
+            for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++)
+            {
+                const uint32_t va = m_scan.Listed()[i];
+                ImGui::PushID(i);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::PushFont(Ui::fonts.mono, 0.0f);
+                if (ImGui::Selectable(Hex32(va).c_str(), false,
+                                      ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick |
+                                          ImGuiSelectableFlags_AllowOverlap) &&
+                    ImGui::IsMouseDoubleClicked(0))
+                    ShowInMemory(va);
+                ImGui::PopFont();
+                double cur = 0, last = 0;
+                const bool haveNow = ReadTyped(m_az, va, t, cur);
+                const bool haveLast = m_scan.LastValue(va, last);
+                ImGui::TableSetColumnIndex(1);
+                if (haveNow)
+                {
+                    const ImVec4 c = haveLast && cur != last ? Ui::kChanged : Ui::kText;
+                    Ui::TextMono(FormatValue(t, cur).c_str(), &c);
+                }
+                else
+                    ImGui::TextColored(Ui::kDim, "unreadable");
+                ImGui::TableSetColumnIndex(2);
+                if (haveLast)
+                    Ui::TextMono(FormatValue(t, last).c_str(), &Ui::kDim);
+                ImGui::TableSetColumnIndex(3);
+                if (haveNow)
+                    Ui::TextMono(HexOf(t, cur).c_str(), &Ui::kDim);
+                ImGui::TableSetColumnIndex(4);
+                if (Ui::IconButton("w", ICON_EYE, "Add to the watch list"))
+                    AddWatch(va, t, "");
+                ImGui::SameLine();
+                if (Ui::IconButton("m", ICON_CHIP, "Show in Browse memory (or double-click the row)"))
+                    ShowInMemory(va);
+                ImGui::PopID();
+            }
+        ImGui::EndTable();
+    }
+}
+
+// ------------------------------------------------------------------ Compare saves
+
+void App::SavesPage()
+{
+    Ui::Title(ICON_SAVE, "Compare saves",
+              "While this is open, it keeps a copy of the game's save every time the game saves. Do one thing in the "
+              "game between two saves, then compare them: the bytes that changed show where the game records it.");
+    ConnectionNotice();
+
+    Ui::BeginCard("folder");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(Ui::kDim, ICON_FOLDER);
+    ImGui::SameLine();
+    if (!m_editFolder)
+    {
+        // Azahar's save folders differ only past "\title\" (its other folder names are all zeros).
+        const std::string folder = Utf8(m_saves.Folder());
+        const size_t title = folder.find("\\title\\");
+        const std::string shown = folder.empty() ? "No save folder yet"
+                                  : title != std::string::npos ? "Azahar's save folder  ...\\" + folder.substr(title + 1)
+                                                               : ShortPath(folder, 90);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(folder.empty() ? Ui::kDim : Ui::kText, "%s", shown.c_str());
+        if (!folder.empty() && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", folder.c_str());
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - Em(6.5f));
+        if (ImGui::Button(ICON_EDIT "  Change", ImVec2(Em(6.5f), 0)))
+        {
+            snprintf(m_folderText, sizeof(m_folderText), "%s", folder.c_str());
+            m_editFolder = true;
         }
     }
-    ImGui::Spacing();
+    else
+    {
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - Em(11.0f));
+        ImGui::InputText("##folder", m_folderText, sizeof(m_folderText));
+        ImGui::SameLine();
+        if (Ui::PrimaryButton("Use", ImVec2(Em(4.5f), 0)))
+        {
+            m_saves.SetFolder(Wide(m_folderText));
+            m_editFolder = false;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(Em(5.0f), 0)))
+            m_editFolder = false;
+    }
+    if (!m_saves.Message().empty())
+        ImGui::TextColored(Ui::kWarn, ICON_WARN "  %s", m_saves.Message().c_str());
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    std::vector<SaveFileHistory> &files = m_saves.Files();
+    if (files.empty())
+    {
+        Ui::Notice(ICON_HISTORY, Ui::kAccent,
+                   "No copies yet. Save in the game to keep the first one, then do one thing and save again.");
+        return;
+    }
+    m_file = std::clamp(m_file, 0, static_cast<int>(files.size()) - 1);
+    SaveFileHistory &file = files[m_file];
+    const int n = static_cast<int>(file.versions.size());
+    if (m_verB < 0 || m_verB >= n)
+        m_verB = n - 1;
+    if (m_verA < 0 || m_verA >= n)
+        m_verA = std::max(0, n - 2);
+
+    auto copyLabel = [&](int i) {
+        char b[96];
+        snprintf(b, sizeof(b), "%s  (%zu bytes)", file.versions[i].when.c_str(), file.versions[i].data.size());
+        return std::string(b);
+    };
+    auto pickCopy = [&](const char *id, int &which) {
+        ImGui::SetNextItemWidth(Em(15.0f));
+        if (ImGui::BeginCombo(id, file.versions[which].when.c_str()))
+        {
+            for (int i = n - 1; i >= 0; i--)
+                if (ImGui::Selectable(copyLabel(i).c_str(), which == i))
+                    which = i;
+            ImGui::EndCombo();
+        }
+    };
+
+    Ui::BeginCard("pick");
+    Ui::Label("File", Em(4.0f));
+    ImGui::SetNextItemWidth(Em(16.0f));
+    char fileLabel[300];
+    snprintf(fileLabel, sizeof(fileLabel), "%s  (%d cop%s)", Utf8(file.rel).c_str(), n, n == 1 ? "y" : "ies");
+    if (ImGui::BeginCombo("##file", fileLabel))
+    {
+        for (int i = 0; i < static_cast<int>(files.size()); i++)
+        {
+            char label[300];
+            snprintf(label, sizeof(label), "%s  (%zu cop%s)##f%d", Utf8(files[i].rel).c_str(), files[i].versions.size(),
+                     files[i].versions.size() == 1 ? "y" : "ies", i);
+            if (ImGui::Selectable(label, m_file == i))
+            {
+                m_file = i;
+                m_verA = m_verB = -1;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (n >= 2)
+    {
+        Ui::Label("Before", Em(4.0f));
+        pickCopy("##before", m_verA);
+        ImGui::SameLine();
+        ImGui::TextColored(Ui::kDim, ICON_RIGHT);
+        ImGui::SameLine();
+        Ui::Label("After");
+        pickCopy("##after", m_verB);
+    }
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+    if (n < 2)
+    {
+        Ui::Notice(ICON_HISTORY, Ui::kAccent, "Only one copy of this file so far. Do something in the game and save again.");
+        return;
+    }
+
+    const std::vector<uint8_t> &a = file.versions[m_verA].data;
+    const std::vector<uint8_t> &b = file.versions[m_verB].data;
+    if (m_foundFile != m_file || m_foundVer != m_verB)
+    {
+        m_found.clear();
+        m_foundFile = m_file;
+        m_foundVer = m_verB;
+    }
+    const std::vector<uint32_t> diff = DiffBytes(a, b);
+    if (diff.empty())
+    {
+        Ui::Notice(ICON_CHECK, Ui::kGood, "These two copies are the same.");
+        return;
+    }
+    if (test.active && test.find >= 0 && !m_found.count(static_cast<uint32_t>(test.find)) && m_az.State() == AzState::Ready)
+        m_found[static_cast<uint32_t>(test.find)] = FindSaveOffset(m_az, Ranges(), b, static_cast<uint32_t>(test.find));
+
+    char count[64];
+    snprintf(count, sizeof(count), "%zu byte%s changed", diff.size(), diff.size() == 1 ? "" : "s");
+    Ui::Pill(count, Ui::kAccent, false);
+    ImGui::SameLine(0, Em(1.0f));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(Ui::kDim, "\"Find in memory\" gives the 3DS address of a byte, which changes as you play.");
+    ImGui::Dummy(ImVec2(0, Em(0.2f)));
+
+    if (ImGui::BeginTable("diffs", 5,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH |
+                              ImGuiTableFlags_PadOuterX,
+                          ImVec2(0, TableHeight(6))))
+    {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, Em(6.0f));
+        ImGui::TableSetupColumn("Before", ImGuiTableColumnFlags_WidthFixed, Em(5.5f));
+        ImGui::TableSetupColumn("After", ImGuiTableColumnFlags_WidthFixed, Em(5.5f));
+        ImGui::TableSetupColumn("What changed", ImGuiTableColumnFlags_WidthFixed, Em(13.0f));
+        ImGui::TableSetupColumn("In memory", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(diff.size()));
+        while (clip.Step())
+            for (int r = clip.DisplayStart; r < clip.DisplayEnd; r++)
+            {
+                const uint32_t off = diff[r];
+                const int x = off < a.size() ? a[off] : -1;
+                const int y = off < b.size() ? b[off] : -1;
+                char text[48];
+                ImGui::PushID(r);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                snprintf(text, sizeof(text), "0x%X", off);
+                Ui::TextMono(text);
+                ImGui::TableSetColumnIndex(1);
+                if (x >= 0)
+                {
+                    snprintf(text, sizeof(text), "%02X  %3d", x, x);
+                    Ui::TextMono(text, &Ui::kDim);
+                }
+                ImGui::TableSetColumnIndex(2);
+                if (y >= 0)
+                {
+                    snprintf(text, sizeof(text), "%02X  %3d", y, y);
+                    Ui::TextMono(text, &Ui::kChanged);
+                }
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextUnformatted(BitChanges(x, y).c_str());
+                ImGui::TableSetColumnIndex(4);
+                auto it = m_found.find(off);
+                if (it == m_found.end())
+                {
+                    ImGui::BeginDisabled(m_az.State() != AzState::Ready || y < 0);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Em(0.5f), Em(0.15f)));
+                    if (ImGui::Button(ICON_SEARCH "  Find in memory"))
+                        m_found[off] = FindSaveOffset(m_az, Ranges(), b, off);
+                    ImGui::PopStyleVar();
+                    ImGui::EndDisabled();
+                }
+                else if (it->second.addresses.empty())
+                {
+                    ImGui::TextColored(Ui::kWarn, ICON_WARN "  Not in memory");
+                    ImGui::SameLine();
+                    Ui::HelpMarker(it->second.how.c_str());
+                }
+                else
+                {
+                    for (size_t k = 0; k < it->second.addresses.size() && k < 3; k++)
+                    {
+                        const uint32_t va = it->second.addresses[k];
+                        ImGui::PushID(static_cast<int>(k));
+                        if (k)
+                            ImGui::SameLine(0, Em(1.0f));
+                        uint8_t live = 0;
+                        const bool haveLive = m_az.Read(va, &live, 1);
+                        snprintf(text, sizeof(text), "%s = %s", Hex32(va).c_str(), haveLive ? std::to_string(live).c_str() : "?");
+                        Ui::TextMono(text, &Ui::kText);
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("%s", it->second.how.c_str());
+                        ImGui::SameLine();
+                        if (Ui::IconButton("w", ICON_EYE, "Add to the watch list"))
+                        {
+                            char name[48];
+                            snprintf(name, sizeof(name), "Save offset 0x%X", off);
+                            AddWatch(va, VType::U8, name);
+                        }
+                        ImGui::PopID();
+                    }
+                    if (it->second.addresses.size() > 3)
+                    {
+                        ImGui::SameLine();
+                        ImGui::TextColored(Ui::kDim, "+%zu more", it->second.addresses.size() - 3);
+                    }
+                }
+                ImGui::PopID();
+            }
+        ImGui::EndTable();
+    }
+}
+
+// ------------------------------------------------------------------ Browse memory
+
+void App::MemoryPage()
+{
+    Ui::Title(ICON_CHIP, "Browse memory",
+              "The game's memory at any 3DS address. Bytes light up when they change; click one to see the values "
+              "that start there.");
+    ConnectionNotice();
+
+    auto go = [&] {
+        double a;
+        if (ParseNumber(m_viewText, a, true))
+            m_viewAddr = static_cast<uint32_t>(a) & ~0xFu;
+    };
+    auto move = [&](int64_t by) {
+        m_viewAddr = static_cast<uint32_t>(static_cast<int64_t>(m_viewAddr) + by);
+        snprintf(m_viewText, sizeof(m_viewText), "%08X", m_viewAddr);
+    };
+    Ui::Label("Address");
+    ImGui::SetNextItemWidth(Em(7.5f));
+    ImGui::PushFont(Ui::fonts.mono, 0.0f);
+    const bool entered = ImGui::InputText("##viewaddress", m_viewText, sizeof(m_viewText),
+                                          ImGuiInputTextFlags_CharsHexadecimal | ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::PopFont();
+    if (entered)
+        go();
+    ImGui::SameLine();
+    if (Ui::PrimaryButton("Go"))
+        go();
+    ImGui::SameLine(0, Em(1.5f));
+    if (ImGui::Button(ICON_LEFT ICON_LEFT "  0x1000"))
+        move(-0x1000);
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_LEFT "  0x100"))
+        move(-0x100);
+    ImGui::SameLine();
+    if (ImGui::Button("0x100  " ICON_RIGHT))
+        move(0x100);
+    ImGui::SameLine();
+    if (ImGui::Button("0x1000  " ICON_RIGHT ICON_RIGHT))
+        move(0x1000);
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    uint8_t bytes[256];
+    std::vector<uint8_t> pageOk;
+    m_az.ReadRange(m_viewAddr, sizeof(bytes), bytes, &pageOk);
+    const uint64_t now = Ms();
+    if (m_viewPrevAddr != m_viewAddr)
+    {
+        std::memcpy(m_viewPrev, bytes, sizeof(bytes));
+        std::fill(std::begin(m_viewChanged), std::end(m_viewChanged), 0);
+        m_viewPrevAddr = m_viewAddr;
+    }
+    auto okAt = [&](int i) { return pageOk[((m_viewAddr + i) >> 12) - (m_viewAddr >> 12)] != 0; };
+
+    // The bytes, in a card on the left.
+    const float inspectorW = Em(14.5f);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Ui::kCard);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Em(0.9f), Em(0.75f)));
+    ImGui::BeginChild("grid", ImVec2(ImGui::GetContentRegionAvail().x - inspectorW - Em(0.8f), 0),
+                      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PushFont(Ui::fonts.mono, 0.0f);
+    const float cell = ImGui::CalcTextSize("00").x;
+    const float gap = Em(0.32f);
+    // Column numbers.
+    ImGui::TextColored(ImVec4(0, 0, 0, 0), "00000000");
+    for (int col = 0; col < 16; col++)
+    {
+        ImGui::SameLine(0, col == 0 ? Em(0.9f) : col == 8 ? gap * 2.5f : gap);
+        char h[4];
+        snprintf(h, sizeof(h), "%02X", col);
+        ImGui::TextColored(ImVec4(0.40f, 0.43f, 0.50f, 1.0f), "%s", h);
+    }
+    for (int row = 0; row < 16; row++)
+    {
+        ImGui::TextColored(Ui::kDim, "%08X", m_viewAddr + row * 16);
+        for (int col = 0; col < 16; col++)
+        {
+            const int i = row * 16 + col;
+            ImGui::SameLine(0, col == 0 ? Em(0.9f) : col == 8 ? gap * 2.5f : gap);
+            if (bytes[i] != m_viewPrev[i])
+                m_viewChanged[i] = now;
+            m_viewPrev[i] = bytes[i];
+            char label[16];
+            if (okAt(i))
+                snprintf(label, sizeof(label), "%02X##b%d", bytes[i], i);
+            else
+                snprintf(label, sizeof(label), "??##b%d", i);
+            ImVec4 colour = FlashColour(m_viewChanged[i], now);
+            if (colour.x == Ui::kText.x && (!okAt(i) || bytes[i] == 0))
+                colour = ImVec4(0.36f, 0.39f, 0.46f, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, colour);
+            ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(1.0f, 0.82f, 0.40f, 0.30f));
+            if (ImGui::Selectable(label, m_selected == i, 0, ImVec2(cell, 0)))
+                m_selected = i;
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::SameLine(0, Em(0.9f));
+        char text[17];
+        for (int col = 0; col < 16; col++)
+        {
+            const uint8_t c = bytes[row * 16 + col];
+            text[col] = c >= 32 && c < 127 ? static_cast<char>(c) : '.';
+        }
+        text[16] = '\0';
+        ImGui::TextColored(ImVec4(0.45f, 0.48f, 0.55f, 1.0f), "%s", text);
+    }
+    ImGui::PopFont();
+    ImGui::EndChild();
+    ImGui::SameLine(0, Em(0.8f));
+
+    // The selected byte, in a card on the right.
+    ImGui::BeginChild("inspector", ImVec2(inspectorW, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+    if (m_selected < 0 || m_selected >= 256)
+    {
+        Ui::Heading("Nothing selected");
+        Ui::Hint("Click a byte to see the values that start there, and to watch it.");
+    }
+    else
+    {
+        const uint32_t va = m_viewAddr + m_selected;
+        Ui::Heading("Selected");
+        ImGui::SameLine();
+        Ui::TextMono(Hex32(va).c_str(), &Ui::kAccent);
+        uint8_t b[4];
+        if (!m_az.Read(va, b, 4))
+            Ui::Hint("Nothing of the game is at this address.");
+        else
+        {
+            uint16_t u16;
+            uint32_t u32;
+            float f;
+            std::memcpy(&u16, b, 2);
+            std::memcpy(&u32, b, 4);
+            std::memcpy(&f, b, 4);
+            char values[4][48];
+            snprintf(values[0], sizeof(values[0]), "%u", b[0]);
+            snprintf(values[1], sizeof(values[1]), "%u", u16);
+            snprintf(values[2], sizeof(values[2]), "%u", u32);
+            snprintf(values[3], sizeof(values[3]), "%.4g", f);
+            char signedText[4][48];
+            snprintf(signedText[0], sizeof(signedText[0]), "signed %d", static_cast<int8_t>(b[0]));
+            snprintf(signedText[1], sizeof(signedText[1]), "signed %d", static_cast<int16_t>(u16));
+            snprintf(signedText[2], sizeof(signedText[2]), "signed %d", static_cast<int32_t>(u32));
+            signedText[3][0] = 0;
+            if (ImGui::BeginTable("values", 3, ImGuiTableFlags_SizingFixedFit))
+            {
+                ImGui::TableSetupColumn("type", ImGuiTableColumnFlags_WidthFixed, Em(4.5f));
+                ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("watch", ImGuiTableColumnFlags_WidthFixed, Em(2.2f));
+                for (int i = 0; i < 4; i++)
+                {
+                    ImGui::PushID(i);
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(Ui::kDim, "%s", kTypeNames[i]);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::AlignTextToFramePadding();
+                    Ui::TextMono(values[i]);
+                    if (signedText[i][0] && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", signedText[i]);
+                    ImGui::TableSetColumnIndex(2);
+                    char tip[48];
+                    snprintf(tip, sizeof(tip), "Watch it as %s", kTypeNames[i]);
+                    if (Ui::IconButton("w", ICON_EYE, tip))
+                        AddWatch(va, kTypes[i], "");
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            // The byte's bits, 7 to 0.
+            ImGui::Dummy(ImVec2(0, Em(0.2f)));
+            ImGui::TextColored(Ui::kDim, "Bits 7 to 0");
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            const float box = Em(1.15f), space = Em(0.25f);
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            for (int bit = 7; bit >= 0; bit--)
+            {
+                const int k = 7 - bit;
+                const ImVec2 p(at.x + k * (box + space) + (k >= 4 ? space : 0), at.y);
+                const bool on = (b[0] >> bit) & 1;
+                dl->AddRectFilled(p, ImVec2(p.x + box, p.y + box), Ui::Col(on ? Ui::kAccent : ImVec4(0.2f, 0.22f, 0.27f, 1.0f)),
+                                  Em(0.25f));
+                const char *digit = on ? "1" : "0";
+                const ImVec2 ds = ImGui::CalcTextSize(digit);
+                dl->AddText(ImVec2(p.x + (box - ds.x) * 0.5f, p.y + (box - ds.y) * 0.5f),
+                            Ui::Col(on ? Ui::kAccentText : Ui::kDim), digit);
+            }
+            ImGui::Dummy(ImVec2(8 * (box + space) + space, box));
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+}
+
+// ------------------------------------------------------------------ Guide
+
+void App::GuidePage()
+{
+    Ui::Title(ICON_HELP, "Guide",
+              "CTR Memory Engine reads the memory of a game running in Azahar and shows it by the addresses the 3DS "
+              "uses: the same ones the 3DS Achievements tracker reads. It never changes the game.");
+    const float width = std::min(ImGui::GetContentRegionAvail().x, Em(50.0f));
+    ImGui::BeginChild("guide", ImVec2(width, 0), ImGuiChildFlags_AutoResizeY);
+
+    Ui::BeginCard("see");
+    Ui::Heading(ICON_SEARCH "   Find a number you can see");
+    Ui::Hint("Lives, coins, a counter, a timer.");
+    Ui::Step(1, "In Search memory, choose Equals, type the number you see, and press First scan. Try 1 byte for small "
+                "numbers, 2 or 4 bytes for bigger ones.");
+    Ui::Step(2, "Change the number in the game, type the new value and press Next scan. Repeat until a few addresses "
+                "are left.");
+    Ui::Step(3, "Press the eye on them to watch them, and check they follow the game.");
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    Ui::BeginCard("hidden");
+    Ui::Heading(ICON_EYE "   Find something you can't see");
+    Ui::Hint("A flag, a boss beaten, a door opened.");
+    Ui::Step(1, "Start with Find: Unknown (compare later), 1 byte.");
+    Ui::Step(2, "Do the thing, then keep the ones that Changed. Wait or do something unrelated, then keep the ones "
+                "that are Unchanged. Repeat.");
+    Ui::Step(3, "Or use the save: games usually record exactly these things (below).");
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    Ui::BeginCard("saves");
+    Ui::Heading(ICON_SAVE "   Use the save file");
+    Ui::Step(1, "Leave this open while you play, and save in the game.");
+    Ui::Step(2, "Do the thing, then save again.");
+    Ui::Step(3, "In Compare saves, pick the two copies. The bytes that changed show where the game records it.");
+    Ui::Step(4, "Find in memory gives that byte's 3DS address, which changes as you play, not only when you save.");
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    Ui::BeginCard("line");
+    Ui::Heading(ICON_CODE "   Turn it into an achievement");
+    Ui::Step(1, "In the watch list, press { } on the address to write a line for the game's definitions.txt.");
+    Ui::Step(2, "Try it on your 3DS with 3DS Achievements.");
+    Ui::Step(3, "Make sure it can't unlock by itself: on the title screen, with a new save, or after loading another "
+                "save file. docs/finding-addresses.md in the 3DS Achievements repository explains more.");
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    Ui::BeginCard("know");
+    Ui::Heading(ICON_INFO "   Good to know");
+    Ui::Hint("Some addresses move every time the game starts: things the game creates while it runs. Restart the "
+             "game and check your address still holds the value. The save, and the game's static data (Code and "
+             "static data), usually stay put.");
+    Ui::EndCard();
+    ImGui::EndChild();
+}
+
+// ------------------------------------------------------------------ the watch list
+
+void App::WatchPanel()
+{
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(Ui::kAccent, ICON_EYE);
+    ImGui::SameLine();
+    Ui::Heading("Watch list");
+    ImGui::SameLine();
+    ImGui::TextColored(Ui::kDim, "%zu", m_watches.size());
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - Em(8.5f));
+    if (ImGui::Button(ICON_ADD "   Add address", ImVec2(Em(8.5f), 0)))
+        ImGui::OpenPopup("add");
+    AddPopup();
+
+    if (m_watches.empty())
+    {
+        ImGui::Dummy(ImVec2(0, Em(0.2f)));
+        Ui::Hint("Nothing here yet. Press the eye on a search result, a changed save byte or a byte in Browse "
+                 "memory, or add an address yourself.");
+        return;
+    }
 
     int remove = -1;
     const uint64_t now = Ms();
-    if (ImGui::BeginTable("watches", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV,
+    if (ImGui::BeginTable("watches", 6,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH |
+                              ImGuiTableFlags_PadOuterX,
                           ImVec2(0, ImGui::GetContentRegionAvail().y)))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Name");
-        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 120);
-        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 80);
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 130);
-        ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, 110);
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 190);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, Em(7.5f));
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, Em(4.5f));
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
+        ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
         ImGui::TableHeadersRow();
         for (int i = 0; i < static_cast<int>(m_watches.size()); i++)
         {
             Watch &w = m_watches[i];
             ImGui::PushID(i);
             ImGui::TableNextRow();
+            const float flash = Flash(w.changedAt, now);
+            if (flash > 0)
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, Ui::Col(Ui::kAccent, 0.10f * flash));
             ImGui::TableSetColumnIndex(0);
             char name[96];
             snprintf(name, sizeof(name), "%s", w.name.c_str());
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
             ImGui::SetNextItemWidth(-1);
             if (ImGui::InputText("##name", name, sizeof(name)))
                 w.name = name;
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered() && !ImGui::IsItemActive())
+                ImGui::SetTooltip("Click to rename");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 SaveWatches();
             ImGui::TableSetColumnIndex(1);
-            if (mono)
-                ImGui::PushFont(mono, 0.0f);
-            ImGui::TextUnformatted(Hex32(w.va).c_str());
-            if (mono)
-                ImGui::PopFont();
+            ImGui::AlignTextToFramePadding();
+            Ui::TextMono(Hex32(w.va).c_str());
             ImGui::TableSetColumnIndex(2);
-            ImGui::TextUnformatted(VTypeName(w.type));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(Ui::kDim, "%s", VTypeName(w.type));
             ImGui::TableSetColumnIndex(3);
-            const bool recent = w.changedAt && now - w.changedAt < 1500;
+            ImGui::AlignTextToFramePadding();
             if (w.haveLast)
-                ImGui::TextColored(recent ? kFlash : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s",
-                                   FormatValue(w.type, w.last).c_str());
+            {
+                const ImVec4 c = FlashColour(w.changedAt, now);
+                Ui::TextMono(FormatValue(w.type, w.last).c_str(), &c);
+            }
             else
-                ImGui::TextColored(kDim, "unreadable");
+                ImGui::TextColored(Ui::kDim, "unreadable");
             ImGui::TableSetColumnIndex(4);
-            ImGui::TextUnformatted(w.haveLast ? HexOf(w.type, w.last).c_str() : "");
+            ImGui::AlignTextToFramePadding();
+            if (w.haveLast)
+                Ui::TextMono(HexOf(w.type, w.last).c_str(), &Ui::kDim);
             ImGui::TableSetColumnIndex(5);
-            if (ImGui::SmallButton("Line"))
+            if (Ui::IconButton("l", ICON_CODE, "Make a line for definitions.txt"))
                 OpenLine(i);
             ImGui::SameLine();
-            if (ImGui::SmallButton("Memory"))
+            if (Ui::IconButton("m", ICON_CHIP, "Show in Browse memory"))
                 ShowInMemory(w.va);
             ImGui::SameLine();
-            if (ImGui::SmallButton("Remove"))
+            if (Ui::IconButton("r", ICON_TRASH, "Remove from the watch list"))
                 remove = i;
             ImGui::PopID();
         }
@@ -574,6 +1256,64 @@ void App::WatchTab()
         SaveWatches();
     }
 }
+
+void App::AddPopup()
+{
+    ImGui::SetNextWindowSize(ImVec2(Em(22.0f), 0));
+    if (!ImGui::BeginPopup("add"))
+        return;
+    Ui::Heading("Add an address");
+    ImGui::Dummy(ImVec2(0, Em(0.2f)));
+    if (ImGui::BeginTable("addform", 2))
+    {
+        ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed, Em(5.0f));
+        ImGui::TableSetupColumn("field", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(Ui::kDim, "Address");
+        ImGui::TableSetColumnIndex(1);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::PushFont(Ui::fonts.mono, 0.0f);
+        if (ImGui::IsWindowAppearing())
+            ImGui::SetKeyboardFocusHere();
+        ImGui::InputTextWithHint("##addaddress", "0x0058799A", m_addAddress, sizeof(m_addAddress),
+                                 ImGuiInputTextFlags_CharsHexadecimal);
+        ImGui::PopFont();
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(Ui::kDim, "Size");
+        ImGui::TableSetColumnIndex(1);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::Combo("##addtype", &m_addType, kTypeNames, 4);
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(Ui::kDim, "Name");
+        ImGui::TableSetColumnIndex(1);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##addname", "optional", m_addName, sizeof(m_addName));
+        ImGui::EndTable();
+    }
+    ImGui::Dummy(ImVec2(0, Em(0.2f)));
+    double a = 0;
+    const bool valid = ParseNumber(m_addAddress, a, true);
+    ImGui::BeginDisabled(!valid);
+    if (Ui::PrimaryButton(ICON_ADD "   Add"))
+    {
+        AddWatch(static_cast<uint32_t>(a), kTypes[m_addType], m_addName);
+        m_addAddress[0] = m_addName[0] = '\0';
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel"))
+        ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+// ------------------------------------------------------------------ the definitions-line maker
 
 void App::OpenLine(int i)
 {
@@ -589,13 +1329,18 @@ void App::OpenLine(int i)
 
 void App::LinePopup()
 {
+    static uint64_t copiedAt = 0;
     if (m_lineOpen)
     {
         ImGui::OpenPopup("Make a definitions line");
         m_lineOpen = false;
+        copiedAt = 0;
     }
-    ImGui::SetNextWindowSize(ImVec2(760, 0), ImGuiCond_Appearing);
-    if (!ImGui::BeginPopupModal("Make a definitions line", nullptr))
+    ImGui::SetNextWindowSize(ImVec2(Em(44.0f), 0), ImGuiCond_Appearing);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Em(1.2f), Em(1.0f)));
+    const bool open = ImGui::BeginPopupModal("Make a definitions line", nullptr, ImGuiWindowFlags_NoTitleBar);
+    ImGui::PopStyleVar();
+    if (!open)
         return;
     if (m_lineWatch < 0 || m_lineWatch >= static_cast<int>(m_watches.size()))
     {
@@ -604,25 +1349,47 @@ void App::LinePopup()
         return;
     }
     const Watch &w = m_watches[m_lineWatch];
-    ImGui::Text("%s, %s at %s", w.name.c_str(), VTypeName(w.type), Hex32(w.va).c_str());
-    ImGui::Spacing();
-    FormLabel("ID (A-Z, 0-9, _)");
-    ImGui::InputText("##id", m_lineId, sizeof(m_lineId), ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_CharsNoBlank);
-    FormLabel("Name");
-    ImGui::InputText("##lname", m_lineName, sizeof(m_lineName));
-    FormLabel("Description");
-    ImGui::InputText("##ldesc", m_lineDesc, sizeof(m_lineDesc));
-    FormLabel("Points");
-    ImGui::SetNextItemWidth(120);
-    ImGui::InputInt("##points", &m_linePoints);
-    m_linePoints = std::clamp(m_linePoints, 0, 1000);
-    const char *cmps[] = {"is exactly", "is at least"};
-    FormLabel("Unlocks when it");
-    ImGui::SetNextItemWidth(160);
-    ImGui::Combo("##cmp", &m_lineCmp, cmps, 2);
+    ImGui::PushFont(Ui::fonts.bold, Ui::kBodySize * 1.2f);
+    ImGui::TextColored(Ui::kAccent, ICON_CODE);
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(160);
-    ImGui::InputText("##lvalue", m_lineValue, sizeof(m_lineValue));
+    ImGui::TextUnformatted("Make a definitions line");
+    ImGui::PopFont();
+    ImGui::TextColored(Ui::kDim, "%s  \xC2\xB7  %s at %s", w.name.c_str(), VTypeName(w.type), Hex32(w.va).c_str());
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    if (ImGui::BeginTable("lineform", 2))
+    {
+        ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
+        ImGui::TableSetupColumn("field", ImGuiTableColumnFlags_WidthStretch);
+        auto row = [](const char *label) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(Ui::kDim, "%s", label);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::SetNextItemWidth(-1);
+        };
+        row("ID");
+        ImGui::PushFont(Ui::fonts.mono, 0.0f);
+        ImGui::InputText("##id", m_lineId, sizeof(m_lineId), ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_CharsNoBlank);
+        ImGui::PopFont();
+        row("Name");
+        ImGui::InputTextWithHint("##lname", "What the player sees", m_lineName, sizeof(m_lineName));
+        row("Description");
+        ImGui::InputTextWithHint("##ldesc", "What to do to earn it", m_lineDesc, sizeof(m_lineDesc));
+        row("Points");
+        ImGui::SetNextItemWidth(Em(8.0f));
+        ImGui::InputInt("##points", &m_linePoints);
+        m_linePoints = std::clamp(m_linePoints, 0, 1000);
+        row("Unlocks when it");
+        const char *cmps[] = {"is exactly", "is at least"};
+        ImGui::SetNextItemWidth(Em(9.0f));
+        ImGui::Combo("##cmp", &m_lineCmp, cmps, 2);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(Em(8.0f));
+        ImGui::InputText("##lvalue", m_lineValue, sizeof(m_lineValue));
+        ImGui::EndTable();
+    }
 
     std::string line, problem;
     double value = 0;
@@ -641,354 +1408,41 @@ void App::LinePopup()
                  m_lineCmp == 1 ? ">=" : "", value, m_lineName[0] ? m_lineName : m_lineId, m_lineDesc, m_linePoints);
         line = b;
     }
-    ImGui::Spacing();
+    ImGui::Dummy(ImVec2(0, Em(0.4f)));
     if (!problem.empty())
-        ImGui::TextColored(kWarn, "%s", problem.c_str());
+        Ui::Notice(ICON_WARN, Ui::kWarn, problem.c_str());
     else
     {
-        ImGui::TextUnformatted("Add this line to the game's definitions.txt:");
-        if (mono)
-            ImGui::PushFont(mono, 0.0f);
+        Ui::Heading("Add this line to the game's definitions.txt");
         char copy[600];
         snprintf(copy, sizeof(copy), "%s", line.c_str());
+        ImGui::PushFont(Ui::fonts.mono, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.08f, 0.09f, 0.11f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, Ui::kAccent);
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##line", copy, sizeof(copy), ImGuiInputTextFlags_ReadOnly);
-        if (mono)
-            ImGui::PopFont();
-        if (ImGui::Button("Copy"))
-            ImGui::SetClipboardText(line.c_str());
-        ImGui::SameLine();
+        ImGui::PopStyleColor(2);
+        ImGui::PopFont();
     }
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+    ImGui::BeginDisabled(!problem.empty());
+    if (Ui::PrimaryButton(ICON_COPY "   Copy"))
+    {
+        ImGui::SetClipboardText(line.c_str());
+        copiedAt = Ms();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
     if (ImGui::Button("Close"))
         ImGui::CloseCurrentPopup();
-    ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-    ImGui::TextWrapped("Before sharing it, check it can't unlock by itself: on the title screen, with a new save, or after "
-                       "loading another save file. The guide explains how.");
-    ImGui::PopStyleColor();
+    if (copiedAt && Ms() - copiedAt < 2000)
+    {
+        ImGui::SameLine(0, Em(1.0f));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(Ui::kGood, ICON_CHECK "  Copied");
+    }
+    ImGui::Dummy(ImVec2(0, Em(0.2f)));
+    Ui::Hint("Before sharing it, check it can't unlock by itself: on the title screen, with a new save, or after "
+             "loading another save file.");
     ImGui::EndPopup();
-}
-
-void App::MemoryTab()
-{
-    Label("Address");
-    ImGui::SetNextItemWidth(130);
-    if (ImGui::InputText("##viewaddress", m_viewText, sizeof(m_viewText),
-                         ImGuiInputTextFlags_CharsHexadecimal | ImGuiInputTextFlags_EnterReturnsTrue))
-    {
-        double a;
-        if (ParseNumber(m_viewText, a, true))
-            m_viewAddr = static_cast<uint32_t>(a) & ~0xFu;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Go"))
-    {
-        double a;
-        if (ParseNumber(m_viewText, a, true))
-            m_viewAddr = static_cast<uint32_t>(a) & ~0xFu;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("- 0x100"))
-        m_viewAddr -= 0x100;
-    ImGui::SameLine();
-    if (ImGui::Button("+ 0x100"))
-        m_viewAddr += 0x100;
-    ImGui::SameLine();
-    if (ImGui::Button("- 0x1000"))
-        m_viewAddr -= 0x1000;
-    ImGui::SameLine();
-    if (ImGui::Button("+ 0x1000"))
-        m_viewAddr += 0x1000;
-
-    uint8_t bytes[256];
-    std::vector<uint8_t> pageOk;
-    m_az.ReadRange(m_viewAddr, sizeof(bytes), bytes, &pageOk);
-    const uint64_t now = Ms();
-    if (m_viewPrevAddr != m_viewAddr)
-    {
-        std::memcpy(m_viewPrev, bytes, sizeof(bytes));
-        std::fill(std::begin(m_viewChanged), std::end(m_viewChanged), 0);
-        m_viewPrevAddr = m_viewAddr;
-    }
-    auto okAt = [&](int i) { return pageOk[((m_viewAddr + i) >> 12) - (m_viewAddr >> 12)] != 0; };
-
-    if (mono)
-        ImGui::PushFont(mono, 0.0f);
-    const float cell = ImGui::CalcTextSize("00").x + 6;
-    for (int row = 0; row < 16; row++)
-    {
-        const uint32_t rowAddr = m_viewAddr + row * 16;
-        ImGui::TextColored(kDim, "%08X", rowAddr);
-        for (int col = 0; col < 16; col++)
-        {
-            const int i = row * 16 + col;
-            ImGui::SameLine(0, col == 8 ? 14.0f : 4.0f);
-            if (bytes[i] != m_viewPrev[i])
-                m_viewChanged[i] = now;
-            m_viewPrev[i] = bytes[i];
-            char label[16];
-            if (okAt(i))
-                snprintf(label, sizeof(label), "%02X##b%d", bytes[i], i);
-            else
-                snprintf(label, sizeof(label), "??##b%d", i);
-            const bool recent = m_viewChanged[i] && now - m_viewChanged[i] < 1000;
-            if (recent)
-                ImGui::PushStyleColor(ImGuiCol_Text, kFlash);
-            else if (!okAt(i) || bytes[i] == 0)
-                ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-            else
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_Text));
-            if (ImGui::Selectable(label, m_selected == i, 0, ImVec2(cell - 6, 0)))
-                m_selected = i;
-            ImGui::PopStyleColor();
-        }
-        ImGui::SameLine(0, 16.0f);
-        char text[17];
-        for (int col = 0; col < 16; col++)
-        {
-            const uint8_t c = bytes[row * 16 + col];
-            text[col] = c >= 32 && c < 127 ? static_cast<char>(c) : '.';
-        }
-        text[16] = '\0';
-        ImGui::TextColored(kDim, "%s", text);
-    }
-    if (mono)
-        ImGui::PopFont();
-
-    ImGui::Separator();
-    if (m_selected < 0 || m_selected >= 256)
-    {
-        ImGui::TextColored(kDim, "Click a byte to see the values that start there.");
-        return;
-    }
-    const uint32_t va = m_viewAddr + m_selected;
-    ImGui::Text("At %s:", Hex32(va).c_str());
-    uint8_t b[4];
-    const bool ok = m_az.Read(va, b, 4);
-    if (!ok)
-    {
-        ImGui::TextColored(kDim, "Not readable (nothing of the game is at this address).");
-        return;
-    }
-    uint16_t u16;
-    uint32_t u32;
-    float f;
-    std::memcpy(&u16, b, 2);
-    std::memcpy(&u32, b, 4);
-    std::memcpy(&f, b, 4);
-    ImGui::Text("1 byte: %u (signed %d)    2 bytes: %u (signed %d)    4 bytes: %u (signed %d)    float: %.6g", b[0],
-                static_cast<int8_t>(b[0]), u16, static_cast<int16_t>(u16), u32, static_cast<int32_t>(u32), f);
-    ImGui::Text("Bits of the byte (7..0): %d%d%d%d %d%d%d%d", (b[0] >> 7) & 1, (b[0] >> 6) & 1, (b[0] >> 5) & 1,
-                (b[0] >> 4) & 1, (b[0] >> 3) & 1, (b[0] >> 2) & 1, (b[0] >> 1) & 1, b[0] & 1);
-    ImGui::TextUnformatted("Watch it as:");
-    for (int i = 0; i < 4; i++)
-    {
-        ImGui::SameLine();
-        if (ImGui::SmallButton(kTypeNames[i]))
-            AddWatch(va, kTypes[i], "");
-    }
-}
-
-void App::SavesTab()
-{
-    ImGui::TextWrapped("While this tool runs, it keeps a copy of the game's save every time the game saves. Do one "
-                       "thing in the game, save, and compare the two copies: the bytes that changed show where the "
-                       "game records it. \"Find in memory\" then looks for the save's copy in RAM and gives the 3DS "
-                       "address, which updates as you play (the file only changes when you save).");
-    ImGui::SetNextItemWidth(-200);
-    ImGui::InputText("##folder", m_folderText, sizeof(m_folderText));
-    ImGui::SameLine();
-    if (ImGui::Button("Use this folder"))
-        m_saves.SetFolder(Wide(m_folderText));
-    if (!m_saves.Message().empty())
-        ImGui::TextColored(kWarn, "%s", m_saves.Message().c_str());
-
-    std::vector<SaveFileHistory> &files = m_saves.Files();
-    if (files.empty())
-    {
-        ImGui::TextColored(kDim, "No save files seen yet.");
-        return;
-    }
-    m_file = std::clamp(m_file, 0, static_cast<int>(files.size()) - 1);
-
-    ImGui::BeginChild("files", ImVec2(330, 0), ImGuiChildFlags_Borders);
-    ImGui::TextUnformatted("Files");
-    for (int i = 0; i < static_cast<int>(files.size()); i++)
-    {
-        char label[300];
-        snprintf(label, sizeof(label), "%s  (%d cop%s)##f%d", Utf8(files[i].rel).c_str(),
-                 static_cast<int>(files[i].versions.size()), files[i].versions.size() == 1 ? "y" : "ies", i);
-        if (ImGui::Selectable(label, m_file == i))
-        {
-            m_file = i;
-            m_verA = m_verB = -1;
-        }
-    }
-    ImGui::Separator();
-    ImGui::TextUnformatted("Copies, newest first");
-    ImGui::TextColored(kDim, "Before  After");
-    SaveFileHistory &file = files[m_file];
-    const int n = static_cast<int>(file.versions.size());
-    if (m_verB < 0 || m_verB >= n)
-        m_verB = n - 1;
-    if (m_verA < 0 || m_verA >= n)
-        m_verA = std::max(0, n - 2);
-    for (int i = n - 1; i >= 0; i--)
-    {
-        ImGui::PushID(i);
-        ImGui::RadioButton("##a", &m_verA, i);
-        ImGui::SameLine();
-        ImGui::RadioButton("##b", &m_verB, i);
-        ImGui::SameLine();
-        ImGui::Text("%s  %zu bytes", file.versions[i].when.c_str(), file.versions[i].data.size());
-        ImGui::PopID();
-    }
-    ImGui::EndChild();
-    ImGui::SameLine();
-
-    ImGui::BeginChild("diff", ImVec2(0, 0), ImGuiChildFlags_Borders);
-    if (n < 2)
-    {
-        ImGui::TextWrapped("Only one copy so far. Do something in the game and save again to get a second one.");
-        ImGui::EndChild();
-        return;
-    }
-    const std::vector<uint8_t> &a = file.versions[m_verA].data;
-    const std::vector<uint8_t> &b = file.versions[m_verB].data;
-    if (m_foundFile != m_file || m_foundVer != m_verB)
-    {
-        m_found.clear();
-        m_foundFile = m_file;
-        m_foundVer = m_verB;
-    }
-    const std::vector<uint32_t> diff = DiffBytes(a, b);
-    ImGui::Text("Before: %s    After: %s    %zu byte%s changed", file.versions[m_verA].when.c_str(),
-                file.versions[m_verB].when.c_str(), diff.size(), diff.size() == 1 ? "" : "s");
-    if (diff.empty())
-    {
-        ImGui::EndChild();
-        return;
-    }
-    if (test.active && test.find >= 0 && !m_found.count(static_cast<uint32_t>(test.find)) && m_az.State() == AzState::Ready)
-        m_found[static_cast<uint32_t>(test.find)] = FindSaveOffset(m_az, Ranges(), b, static_cast<uint32_t>(test.find));
-    if (ImGui::BeginTable("diffs", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV,
-                          ImVec2(0, ImGui::GetContentRegionAvail().y)))
-    {
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 90);
-        ImGui::TableSetupColumn("Before", ImGuiTableColumnFlags_WidthFixed, 80);
-        ImGui::TableSetupColumn("After", ImGuiTableColumnFlags_WidthFixed, 80);
-        ImGui::TableSetupColumn("What changed", ImGuiTableColumnFlags_WidthFixed, 200);
-        ImGui::TableSetupColumn("In memory");
-        ImGui::TableHeadersRow();
-        ImGuiListClipper clip;
-        clip.Begin(static_cast<int>(diff.size()));
-        while (clip.Step())
-            for (int r = clip.DisplayStart; r < clip.DisplayEnd; r++)
-            {
-                const uint32_t off = diff[r];
-                const int x = off < a.size() ? a[off] : -1;
-                const int y = off < b.size() ? b[off] : -1;
-                ImGui::PushID(r);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                if (mono)
-                    ImGui::PushFont(mono, 0.0f);
-                ImGui::Text("0x%X", off);
-                ImGui::TableSetColumnIndex(1);
-                if (x >= 0)
-                    ImGui::Text("%02X (%d)", x, x);
-                ImGui::TableSetColumnIndex(2);
-                if (y >= 0)
-                    ImGui::Text("%02X (%d)", y, y);
-                if (mono)
-                    ImGui::PopFont();
-                ImGui::TableSetColumnIndex(3);
-                ImGui::TextUnformatted(BitChanges(x, y).c_str());
-                ImGui::TableSetColumnIndex(4);
-                auto it = m_found.find(off);
-                if (it == m_found.end())
-                {
-                    ImGui::BeginDisabled(m_az.State() != AzState::Ready || y < 0);
-                    if (ImGui::SmallButton("Find in memory"))
-                        m_found[off] = FindSaveOffset(m_az, Ranges(), b, off);
-                    ImGui::EndDisabled();
-                }
-                else if (it->second.addresses.empty())
-                {
-                    ImGui::TextColored(kWarn, "not found");
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("%s", it->second.how.c_str());
-                }
-                else
-                {
-                    for (size_t k = 0; k < it->second.addresses.size() && k < 4; k++)
-                    {
-                        const uint32_t va = it->second.addresses[k];
-                        ImGui::PushID(static_cast<int>(k));
-                        if (k)
-                            ImGui::SameLine();
-                        uint8_t live = 0;
-                        const bool haveLive = m_az.Read(va, &live, 1);
-                        ImGui::Text("%s = %s", Hex32(va).c_str(), haveLive ? std::to_string(live).c_str() : "?");
-                        if (ImGui::IsItemHovered())
-                            ImGui::SetTooltip("%s", it->second.how.c_str());
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Watch"))
-                            AddWatch(va, VType::U8, "Save offset 0x" + [&] {
-                                char h[16];
-                                snprintf(h, sizeof(h), "%X", off);
-                                return std::string(h);
-                            }());
-                        ImGui::PopID();
-                    }
-                    if (it->second.addresses.size() > 4)
-                    {
-                        ImGui::SameLine();
-                        ImGui::TextColored(kDim, "+%zu more", it->second.addresses.size() - 4);
-                    }
-                }
-                ImGui::PopID();
-            }
-        ImGui::EndTable();
-    }
-    ImGui::EndChild();
-}
-
-void App::HelpTab()
-{
-    ImGui::TextWrapped(
-        "CTR Memory Engine looks inside a game running in the Azahar emulator and shows its memory by the addresses "
-        "the 3DS uses, the same ones the 3DS Achievements tracker reads. Keep Azahar open with your game running; this "
-        "tool only reads its memory and never changes the game.");
-    ImGui::Spacing();
-    ImGui::TextColored(kFlash, "Finding a number you can see (lives, coins, a counter)");
-    ImGui::TextWrapped(
-        "1. Search: pick the value size (try 1 byte for small numbers, 2 or 4 for bigger ones), choose \"Equals\", "
-        "type the number and press First scan.\n"
-        "2. Change the number in the game, type the new value and press Next scan. Repeat until a few addresses are "
-        "left.\n"
-        "3. Press Watch on the ones left and check they follow the game.");
-    ImGui::Spacing();
-    ImGui::TextColored(kFlash, "Finding something you can't see (a flag, a boss beaten)");
-    ImGui::TextWrapped(
-        "Start with \"Unknown (compare later)\" (1 byte), then alternate: do the thing and scan \"Changed\", wait "
-        "or do something unrelated and scan \"Unchanged\". Or use the Save files tab: game saves usually record "
-        "exactly these things.");
-    ImGui::Spacing();
-    ImGui::TextColored(kFlash, "Using the save file");
-    ImGui::TextWrapped(
-        "Leave this tool running while you play. Save, do the thing, save again, then compare the two copies in the "
-        "Save files tab. \"Find in memory\" turns a changed byte into a 3DS address you can watch live.");
-    ImGui::Spacing();
-    ImGui::TextColored(kFlash, "Making it an achievement");
-    ImGui::TextWrapped(
-        "In the Watch list, \"Line\" writes a line for the game's definitions.txt. Then check it on your 3DS with "
-        "3DS Achievements, and make sure it can't unlock by itself (title screen, a new save, another save file). "
-        "The full guide is docs/finding-addresses.md in the 3DS Achievements repository.");
-    ImGui::Spacing();
-    ImGui::TextColored(kFlash, "Good to know");
-    ImGui::TextWrapped(
-        "Some addresses move each time the game starts (things the game creates while it runs). Restart the game "
-        "and check your address still holds the value. Values in the save, and the game's static data (Code and "
-        "static data), usually stay put.");
 }

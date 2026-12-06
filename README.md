@@ -6,18 +6,18 @@ It only reads Azahar's memory. It never changes the game.
 
 ## What it does
 
-- **Search:** look for a value you can see (lives, coins, a counter) and narrow it down scan by scan, or start from "unknown" and keep what changed or didn't, for things you can't see.
-- **Watch list:** keep an eye on addresses; values light up when they change. **Line** turns one into a line for a game's `definitions.txt`.
-- **Memory:** browse memory at any 3DS address, with recently changed bytes highlighted and the values that start at a byte.
-- **Save files:** while the tool runs, it keeps a copy of the game's save every time the game saves. Compare two copies to see which bytes and bits changed, then **Find in memory** gives the 3DS address of that byte in the game's RAM, which changes as you play.
+- **Search memory:** look for a value you can see (lives, coins, a counter) and narrow it down scan by scan, or start from "unknown" and keep what changed or didn't, for things you can't see.
+- **Compare saves:** while the tool runs, it keeps a copy of the game's save every time the game saves. Compare two copies to see which bytes and bits changed, then **Find in memory** gives the 3DS address of that byte in the game's RAM, which changes as you play.
+- **Browse memory:** memory at any 3DS address, with recently changed bytes lit up, and the values and bits that start at the selected byte.
+- **Watch list**, always at the bottom: addresses you keep an eye on, lit up when they change. The **{ }** button turns one into a line for a game's `definitions.txt`.
 
 Watch lists are kept per game in `watch\`, and save copies in `history\`, next to the program.
 
 ## Using it
 
 1. Start Azahar and your game (your own dump; see [3ds.hacks.guide](https://3ds.hacks.guide/) for dumping games).
-2. Open `CTR-Memory-Engine.exe`. The top line says when it's connected and which game is running.
-3. The **Help** tab walks through finding a number, a hidden flag, and a change in the save.
+2. Open `CTR-Memory-Engine.exe`. The top right shows when it's connected and which game is running.
+3. The **Guide** walks through finding a number, a hidden flag, and a change in the save.
 
 It works with Azahar, and should work with the emulators it comes from (Citra, Lime3DS). Windows 10 or 11.
 

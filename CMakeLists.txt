@@ -19,7 +19,7 @@ add_library(engine_core STATIC src/azahar.cpp src/scanner.cpp src/saves.cpp src/
 target_include_directories(engine_core PUBLIC src)
 target_compile_definitions(engine_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 
-add_executable(CTR-Memory-Engine WIN32 src/main.cpp src/app.cpp)
+add_executable(CTR-Memory-Engine WIN32 src/main.cpp src/app.cpp src/ui.cpp)
 target_link_libraries(CTR-Memory-Engine PRIVATE engine_core imgui opengl32)
 
 # cmecheck: the same core from a console, for testing against a running Azahar.

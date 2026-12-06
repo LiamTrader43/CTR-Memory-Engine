@@ -1,5 +1,6 @@
 // CTR Memory Engine: a window (Win32 + OpenGL) running the app's Dear ImGui interface.
 #include "app.h"
+#include "ui.h"
 
 #include "backends/imgui_impl_opengl3.h"
 #include "backends/imgui_impl_win32.h"
@@ -63,17 +64,6 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-ImFont *AddFont(const char *file, float size)
-{
-    wchar_t windir[MAX_PATH];
-    if (!GetWindowsDirectoryW(windir, MAX_PATH))
-        return nullptr;
-    const std::filesystem::path path = std::filesystem::path(windir) / L"Fonts" / file;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec))
-        return nullptr;
-    return ImGui::GetIO().Fonts->AddFontFromFileTTF(path.string().c_str(), size);
-}
 
 // --shot: the frame just drawn (the back buffer), as a 24-bit BMP.
 bool SaveShot(const std::wstring &path, int w, int h)
@@ -148,12 +138,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;       // nothing written next to the program
-    ImGui::StyleColorsDark();
-    ImGuiStyle &style = ImGui::GetStyle();
-    style.ScaleAllSizes(scale);
-    style.FontScaleDpi = scale;
-    style.FrameRounding = 4;
-    style.TabRounding = 4;
+    Ui::Load(scale);
 
     App app;
     // Test/screenshot mode: --shot <file.bmp> [--tab N] [--memory ADDR] [--scan TYPE VALUE] [--watch ADDR TYPE]...
@@ -170,6 +155,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
                 shot = next();
             else if (a == L"--tab")
                 app.test.tab = static_cast<int>(num(next()));
+            else if (a == L"--nogame")
+                app.test.waitForGame = false;
             else if (a == L"--find")
                 app.test.find = static_cast<int>(num(next()));
             else if (a == L"--line")
@@ -191,9 +178,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
         LocalFree(argv);
         app.test.active = !shot.empty();
     }
-    if (!AddFont("segoeui.ttf", 17.0f))
-        io.Fonts->AddFontDefault();
-    app.mono = AddFont("consola.ttf", 16.0f);
 
     ImGui_ImplWin32_InitForOpenGL(hwnd);
     ImGui_ImplOpenGL3_Init();
