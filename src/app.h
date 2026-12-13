@@ -12,6 +12,7 @@
 #include "imgui.h"
 
 #include <cstdint>
+#include <future>
 #include <map>
 #include <string>
 #include <vector>
@@ -52,12 +53,17 @@ struct TestPlan
     bool scan = false;                  // run a first scan for scanValue
     VType scanType = VType::U32;
     double scanValue = 0;
+    bool scanUnknown = false;           // --scan <type> unknown: a first scan for everything
     std::vector<std::pair<uint32_t, VType>> watches;
     std::vector<std::string> watchNames;          // --wname: the name of the watch before it
     std::string lineId, lineName, lineDesc, lineValue;   // fill the line maker in
     bool lineAtLeast = false;
+    bool lineBit = false;               // --linebit: "has bit" (the value is the bit's number)
     int line = -1;                      // open the line maker for this watch
     int find = -1;                      // Compare saves: find this offset of the newer copy in memory
+    std::string next;                   // --next: a next scan after the first (changed, unchanged, bitson, bitsoff, up, down)
+    std::string findText;               // --findtext: Browse memory's find (text; --findmode 1 UTF-16, 2 hex bytes)
+    int findMode = 0;
     uint32_t pointers = 0;              // Find pointers: scan for chains to this address
     int pointerLevels = 2;
     bool waitForGame = true;            // false: take the shot without a game (the empty states)
@@ -110,6 +116,8 @@ private:
     void LoadWatches();
     void SaveWatches();
     void ShowInMemory(uint32_t va);
+    void StartFind();
+    void PollFind();
     void FindPointersTo(uint32_t va, VType type);
     std::vector<ScanRange> Ranges() const;
     std::string GameName() const;
@@ -154,6 +162,15 @@ private:
     uint8_t m_viewPrev[256] = {};
     uint64_t m_viewChanged[256] = {};
     uint32_t m_viewPrevAddr = 0;
+    // ... its find: text, UTF-16 text or hex bytes, run on a thread; the matches, and the one shown.
+    int m_findMode = 0;
+    char m_findText[128] = "";
+    std::string m_findNote;
+    std::vector<uint32_t> m_findHits;
+    uint32_t m_findLength = 0;
+    int m_findAt = -1;
+    std::future<std::vector<uint32_t>> m_findJob;
+    bool m_testNextDone = false;
 
     // Compare saves
     int m_file = 0, m_verA = -1, m_verB = -1;

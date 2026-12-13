@@ -31,6 +31,8 @@ std::string ChainToken(const PointerChain &chain);
 bool ParseChainToken(const std::string &token, PointerChain &chain);
 // The condition for a definitions line: "I:0xX006673c8_I:0xX000010_0xH001e70".
 std::string ChainCondition(const PointerChain &chain, VType type);
+// The same with rcheevos' size prefix given ("0xH", "0xP" for bit 3...) and `extra` added to the last offset.
+std::string ChainCondition(const PointerChain &chain, const char *size, uint32_t extra);
 
 class PointerScanner
 {

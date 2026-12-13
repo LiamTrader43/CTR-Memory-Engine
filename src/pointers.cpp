@@ -82,6 +82,11 @@ bool ParseChainToken(const std::string &token, PointerChain &chain)
 
 std::string ChainCondition(const PointerChain &chain, VType type)
 {
+    return ChainCondition(chain, VSize(type) == 1 ? "0xH" : VSize(type) == 2 ? "0x" : "0xX", 0);
+}
+
+std::string ChainCondition(const PointerChain &chain, const char *size, uint32_t extra)
+{
     // rcheevos: I: adds the value read to the next address; 0xH 8-bit, 0x 16-bit, 0xX 32-bit.
     char b[48];
     snprintf(b, sizeof(b), "I:0xX%08x", chain.base);
@@ -91,8 +96,7 @@ std::string ChainCondition(const PointerChain &chain, VType type)
         snprintf(b, sizeof(b), "_I:0xX%06x", chain.offsets[i]);
         s += b;
     }
-    const char *size = type == VType::U8 ? "0xH" : type == VType::U16 ? "0x" : "0xX";
-    snprintf(b, sizeof(b), "_%s%06x", size, chain.offsets.empty() ? 0u : chain.offsets.back());
+    snprintf(b, sizeof(b), "_%s%06x", size, (chain.offsets.empty() ? 0u : chain.offsets.back()) + extra);
     return s + b;
 }
 

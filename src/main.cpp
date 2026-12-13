@@ -106,7 +106,8 @@ bool SaveShot(const std::wstring &path, int w, int h)
 
 VType TypeArg(const std::wstring &s)
 {
-    return s == L"u8" ? VType::U8 : s == L"u16" ? VType::U16 : s == L"f32" ? VType::F32 : VType::U32;
+    return s == L"u8" ? VType::U8 : s == L"u16" ? VType::U16 : s == L"f32" ? VType::F32 : s == L"s8" ? VType::S8
+           : s == L"s16" ? VType::S16 : s == L"s32" ? VType::S32 : VType::U32;
 }
 } // namespace
 
@@ -171,7 +172,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
             {
                 app.test.scan = true;
                 app.test.scanType = TypeArg(next());
-                app.test.scanValue = static_cast<double>(std::wcstod(next().c_str(), nullptr));
+                const std::wstring value = next();
+                app.test.scanUnknown = value == L"unknown";
+                app.test.scanValue = static_cast<double>(std::wcstod(value.c_str(), nullptr));
             }
             else if (a == L"--watch")
             {
@@ -191,6 +194,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
                 app.test.lineValue = Utf8(next());
             else if (a == L"--lineatleast")
                 app.test.lineAtLeast = true;
+            else if (a == L"--linebit")
+                app.test.lineBit = true;
             else if (a == L"--set")
             {
                 const uint32_t va = num(next());
@@ -201,6 +206,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
                 app.test.freeze.push_back(static_cast<int>(num(next())));
             else if (a == L"--edit")
                 app.test.edit = static_cast<int>(num(next()));
+            else if (a == L"--next")
+                app.test.next = Utf8(next());
+            else if (a == L"--findtext")
+                app.test.findText = Utf8(next());
+            else if (a == L"--findmode")
+                app.test.findMode = static_cast<int>(num(next()));
         }
         LocalFree(argv);
         app.test.active = !shot.empty();

@@ -16,11 +16,26 @@ using Ui::Em;
 
 namespace
 {
-const VType kTypes[] = {VType::U8, VType::U16, VType::U32, VType::F32};
-const char *const kTypeNames[] = {"1 byte", "2 bytes", "4 bytes", "Float"};
+const VType kTypes[] = {VType::U8, VType::U16, VType::U32, VType::S8, VType::S16, VType::S32, VType::F32};
+const char *const kTypeNames[] = {"1 byte", "2 bytes", "4 bytes", "1 byte, signed", "2 bytes, signed", "4 bytes, signed",
+                                  "Float"};
+constexpr int kTypeCount = 7;
+// Browse memory's side panel: each size once (a signed reading is in the tooltip).
+const VType kInspect[] = {VType::U8, VType::U16, VType::U32, VType::F32};
+const char *const kInspectNames[] = {"1 byte", "2 bytes", "4 bytes", "Float"};
+const char *const kFindModes[] = {"Text", "Text (UTF-16)", "Hex bytes"};
+
+int TypeIndex(VType t)
+{
+    for (int i = 0; i < kTypeCount; i++)
+        if (kTypes[i] == t)
+            return i;
+    return 0;
+}
 const Cmp kFirstCmps[] = {Cmp::Exact, Cmp::Unknown, Cmp::Greater, Cmp::Less, Cmp::Between};
-const Cmp kNextCmps[] = {Cmp::Exact,       Cmp::Changed,     Cmp::Unchanged, Cmp::Increased, Cmp::Decreased,
-                         Cmp::IncreasedBy, Cmp::DecreasedBy, Cmp::Greater,   Cmp::Less,      Cmp::Between};
+const Cmp kNextCmps[] = {Cmp::Exact,     Cmp::Changed,     Cmp::Unchanged,   Cmp::BitOn,   Cmp::BitOff, Cmp::Increased,
+                         Cmp::Decreased, Cmp::IncreasedBy, Cmp::DecreasedBy, Cmp::Greater, Cmp::Less,   Cmp::Between};
+constexpr int kNextCount = 12;
 constexpr uint64_t kFlashMs = 1500;     // how long a change stays lit
 
 bool NeedsA(Cmp c)
@@ -37,6 +52,9 @@ const char *TypeToken(VType t)
     case VType::U16: return "u16";
     case VType::U32: return "u32";
     case VType::F32: return "f32";
+    case VType::S8: return "s8";
+    case VType::S16: return "s16";
+    case VType::S32: return "s32";
     }
     return "u8";
 }
@@ -63,9 +81,62 @@ std::string HexOf(VType t, double v)
         snprintf(b, sizeof(b), "0x%08X", raw);
     }
     else
-        snprintf(b, sizeof(b), t == VType::U8 ? "0x%02X" : t == VType::U16 ? "0x%04X" : "0x%08X",
-                 static_cast<unsigned>(v));
+        snprintf(b, sizeof(b), VSize(t) == 1 ? "0x%02llX" : VSize(t) == 2 ? "0x%04llX" : "0x%08llX",
+                 static_cast<unsigned long long>(static_cast<int64_t>(v)) & (VSize(t) == 1 ? 0xFFull : VSize(t) == 2 ? 0xFFFFull : 0xFFFFFFFFull));
     return b;
+}
+
+// The value's raw bits (a signed value's as stored).
+uint64_t RawOf(VType t, double v)
+{
+    return static_cast<uint64_t>(static_cast<int64_t>(v)) & (VSize(t) == 1 ? 0xFFull : VSize(t) == 2 ? 0xFFFFull : 0xFFFFFFFFull);
+}
+
+// The bits that changed from a to b, shortly: "3 on, 0 off" (at most four, then "...").
+std::string BitsChanged(uint64_t a, uint64_t b, int bits)
+{
+    std::string s;
+    int shown = 0;
+    for (int bit = 0; bit < bits; bit++)
+    {
+        const int was = (a >> bit) & 1, now = (b >> bit) & 1;
+        if (was == now)
+            continue;
+        if (++shown > 4)
+            return s + ", ...";
+        if (!s.empty())
+            s += ", ";
+        s += std::to_string(bit) + (now ? " on" : " off");
+    }
+    return s;
+}
+
+// The bytes to look for: text as UTF-8 (plain ASCII for most games), as UTF-16, or hex digits in pairs
+// (spaces allowed). Empty if it isn't one.
+std::vector<uint8_t> FindPattern(int mode, const char *text)
+{
+    std::vector<uint8_t> out;
+    if (mode == 0)
+        out.assign(text, text + std::strlen(text));
+    else if (mode == 1)
+    {
+        for (wchar_t c : Wide(text))
+            out.push_back(static_cast<uint8_t>(c)), out.push_back(static_cast<uint8_t>(c >> 8));
+    }
+    else
+    {
+        std::string digits;
+        for (const char *p = text; *p; p++)
+            if (std::isxdigit(static_cast<unsigned char>(*p)))
+                digits += *p;
+            else if (*p != ' ' && *p != ',' && *p != '-')
+                return {};
+        if (digits.size() % 2)
+            return {};
+        for (size_t i = 0; i < digits.size(); i += 2)
+            out.push_back(static_cast<uint8_t>(std::stoul(digits.substr(i, 2), nullptr, 16)));
+    }
+    return out;
 }
 
 // "bit 3 on, bit 0 off" for a byte that went from a to b.
@@ -241,7 +312,7 @@ void App::AddWatch(uint32_t va, VType type, const std::string &name, const std::
 void App::FindPointersTo(uint32_t va, VType type)
 {
     snprintf(m_ptrTarget, sizeof(m_ptrTarget), "%08X", va);
-    m_ptrType = static_cast<int>(type);
+    m_ptrType = TypeIndex(type);
     m_page = Page::Pointers;
 }
 
@@ -276,7 +347,8 @@ void App::LoadWatches()
         Watch w;
         w.va = chain.base;
         w.offsets = chain.offsets;
-        w.type = type == "u16" ? VType::U16 : type == "u32" ? VType::U32 : type == "f32" ? VType::F32 : VType::U8;
+        w.type = type == "u16" ? VType::U16 : type == "u32" ? VType::U32 : type == "f32" ? VType::F32
+                 : type == "s8" ? VType::S8 : type == "s16" ? VType::S16 : type == "s32" ? VType::S32 : VType::U8;
         w.name = name;
         m_watches.push_back(w);
     }
@@ -341,10 +413,10 @@ void App::RunTest()
                 snprintf(m_lineDesc, sizeof(m_lineDesc), "%s", test.lineDesc.c_str());
             if (!test.lineValue.empty())
                 snprintf(m_lineValue, sizeof(m_lineValue), "%s", test.lineValue.c_str());
-            m_lineCmp = test.lineAtLeast ? 1 : 0;
+            m_lineCmp = test.lineBit ? 2 : test.lineAtLeast ? 1 : 0;
         }
         if (test.scan)
-            m_scan.First(m_az, Ranges(), test.scanType, true, Cmp::Exact, test.scanValue, 0);
+            m_scan.First(m_az, Ranges(), test.scanType, true, test.scanUnknown ? Cmp::Unknown : Cmp::Exact, test.scanValue, 0);
         if (test.pointers)
         {
             FindPointersTo(test.pointers, VType::U8);
@@ -353,8 +425,26 @@ void App::RunTest()
         }
         m_page = test.tab == 2 ? Page::Memory : test.tab == 3 ? Page::Saves : test.tab == 4 ? Page::Guide
                  : test.tab == 5 ? Page::Pointers : Page::Search;
+        if (!test.findText.empty())
+        {
+            m_findMode = test.findMode;
+            snprintf(m_findText, sizeof(m_findText), "%s", test.findText.c_str());
+            StartFind();
+        }
     }
-    if (!m_scan.Busy() && !m_pointers.Busy())
+    // A next scan, a little after the first (the game moves on meanwhile).
+    if (!test.next.empty() && !m_testNextDone && m_scan.Started() && !m_scan.Busy() && m_testFrames >= 20)
+    {
+        const std::string &n = test.next;
+        const Cmp c = n == "unchanged" ? Cmp::Unchanged : n == "bitson" ? Cmp::BitOn : n == "bitsoff" ? Cmp::BitOff
+                      : n == "up" ? Cmp::Increased : n == "down" ? Cmp::Decreased : Cmp::Changed;
+        m_scan.Next(m_az, c, 0, 0);
+        m_nextCmp = static_cast<int>(std::find(std::begin(kNextCmps), std::end(kNextCmps), c) - std::begin(kNextCmps));
+        m_testNextDone = true;
+        m_testFrames = 0;
+        return;
+    }
+    if (!m_scan.Busy() && !m_pointers.Busy() && !m_findJob.valid())
         m_testFrames++;
 }
 
@@ -583,8 +673,10 @@ void App::SearchPage()
         ImGui::Combo("##first", &m_firstCmp, names, 5);
         ImGui::SameLine(0, Em(1.0f));
         Ui::Label("Size");
-        ImGui::SetNextItemWidth(Em(6.5f));
-        ImGui::Combo("##size", &m_type, kTypeNames, 4);
+        ImGui::SetNextItemWidth(Em(9.5f));
+        ImGui::Combo("##size", &m_type, kTypeNames, kTypeCount);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("Signed: for numbers that can go below zero (-1 is stored as 255 in 1 byte).");
         ValueInputs(kFirstCmps[m_firstCmp], m_valueA, sizeof(m_valueA), m_valueB, sizeof(m_valueB));
         ImGui::SameLine(0, Em(1.0f));
         ImGui::BeginDisabled(!ready);
@@ -622,12 +714,12 @@ void App::SearchPage()
                  static_cast<unsigned long long>(m_scan.Count()), VTypeName(m_scan.Type()));
         Ui::Pill(status, Ui::kAccent, false);
         ImGui::Dummy(ImVec2(0, Em(0.1f)));
-        const char *names[10];
-        for (int i = 0; i < 10; i++)
+        const char *names[kNextCount];
+        for (int i = 0; i < kNextCount; i++)
             names[i] = CmpName(kNextCmps[i]);
         Ui::Label("Keep the ones that");
         ImGui::SetNextItemWidth(Em(11.0f));
-        ImGui::Combo("##next", &m_nextCmp, names, 10);
+        ImGui::Combo("##next", &m_nextCmp, names, kNextCount);
         ValueInputs(kNextCmps[m_nextCmp], m_valueA, sizeof(m_valueA), m_valueB, sizeof(m_valueB));
         ImGui::SameLine(0, Em(1.0f));
         ImGui::BeginDisabled(!ready);
@@ -639,10 +731,17 @@ void App::SearchPage()
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
+        ImGui::BeginDisabled(!m_scan.CanUndo());
+        if (ImGui::Button(ICON_UNDO "   Undo"))
+            m_scan.Undo();
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("Go back to before the last scan (one step)");
+        ImGui::SameLine();
         if (ImGui::Button(ICON_REFRESH "   Start over"))
             m_scan.Reset();
         Ui::Hint("Change the value in the game between scans. \"Changed\", \"Went up\" and the others compare with "
-                 "the last scan.");
+                 "the last scan. For a flag, \"A bit turned on\" keeps the bytes where one did.");
     }
     if (!m_searchError.empty())
         ImGui::TextColored(Ui::kBad, ICON_WARN "  %s", m_searchError.c_str());
@@ -668,7 +767,7 @@ void App::SearchPage()
     }
 
     const VType t = m_scan.Type();
-    if (ImGui::BeginTable("results", 5,
+    if (ImGui::BeginTable("results", 6,
                           ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH |
                               ImGuiTableFlags_PadOuterX,
                           ImVec2(0, TableHeight(6))))
@@ -678,6 +777,7 @@ void App::SearchPage()
         ImGui::TableSetupColumn("Value now", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
         ImGui::TableSetupColumn("At the last scan", ImGuiTableColumnFlags_WidthFixed, Em(8.0f));
         ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
+        ImGui::TableSetupColumn("Bits changed", ImGuiTableColumnFlags_WidthFixed, Em(9.0f));
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
         ImGuiListClipper clip;
@@ -708,6 +808,12 @@ void App::SearchPage()
                 if (haveNow)
                     Ui::TextMono(HexOf(t, cur).c_str(), &Ui::kDim);
                 ImGui::TableSetColumnIndex(4);
+                if (haveNow && haveLast && cur != last && t != VType::F32)
+                {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(Ui::kDim, "%s", BitsChanged(RawOf(t, last), RawOf(t, cur), VSize(t) * 8).c_str());
+                }
+                ImGui::TableSetColumnIndex(5);
                 if (Ui::IconButton("w", ICON_EYE, "Add to the watch list"))
                     AddWatch(va, t, "");
                 ImGui::SameLine();
@@ -997,6 +1103,51 @@ void App::MemoryPage()
     ImGui::SameLine();
     if (ImGui::Button("0x1000  " ICON_RIGHT ICON_RIGHT))
         move(0x1000);
+
+    // Find text or bytes anywhere in the game's memory; the matches are stepped through here.
+    PollFind();
+    Ui::Label("Find");
+    ImGui::SetNextItemWidth(Em(9.0f));
+    ImGui::Combo("##findmode", &m_findMode, kFindModes, 3);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(Em(16.0f));
+    ImGui::PushFont(Ui::fonts.mono, 0.0f);
+    const bool findEnter = ImGui::InputTextWithHint("##findtext", m_findMode == 2 ? "5A 45 4C 44 41" : "ZELDA", m_findText,
+                                                    sizeof(m_findText), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::PopFont();
+    ImGui::SameLine();
+    const bool finding = m_findJob.valid();
+    ImGui::BeginDisabled(finding || m_az.State() != AzState::Ready);
+    if (ImGui::Button(ICON_SEARCH "   Find") || (findEnter && !finding))
+        StartFind();
+    ImGui::EndDisabled();
+    if (!m_findHits.empty())
+    {
+        auto show = [&](int i) {
+            m_findAt = (i + static_cast<int>(m_findHits.size())) % static_cast<int>(m_findHits.size());
+            const uint32_t at = m_findHits[m_findAt];
+            m_viewAddr = at & ~0xFu;
+            snprintf(m_viewText, sizeof(m_viewText), "%08X", m_viewAddr);
+            m_selected = static_cast<int>(at - m_viewAddr);
+        };
+        ImGui::SameLine();
+        if (Ui::IconButton("prev", ICON_LEFT, "The match before"))
+            show(m_findAt - 1);
+        ImGui::SameLine();
+        if (Ui::IconButton("next", ICON_RIGHT, "The next match"))
+            show(m_findAt + 1);
+    }
+    if (finding || !m_findNote.empty())
+    {
+        ImGui::SameLine(0, Em(0.8f));
+        ImGui::AlignTextToFramePadding();
+        if (finding)
+            ImGui::TextColored(Ui::kDim, "Looking through the game's memory...");
+        else if (!m_findHits.empty())
+            ImGui::TextColored(Ui::kDim, "%d of %s", m_findAt + 1, m_findNote.c_str());
+        else
+            ImGui::TextColored(Ui::kWarn, "%s", m_findNote.c_str());
+    }
     ImGui::Dummy(ImVec2(0, Em(0.3f)));
 
     uint8_t bytes[256];
@@ -1052,6 +1203,10 @@ void App::MemoryPage()
             if (ImGui::Selectable(label, m_selected == i, 0, ImVec2(cell, 0)))
                 m_selected = i;
             ImGui::PopStyleColor(2);
+            if (m_findAt >= 0 && m_findAt < static_cast<int>(m_findHits.size()) &&
+                m_viewAddr + i - m_findHits[m_findAt] < m_findLength)
+                ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                                    Ui::Col(Ui::kAccent, 0.85f), Em(0.15f));
         }
         ImGui::SameLine(0, Em(0.9f));
         char text[17];
@@ -1112,16 +1267,16 @@ void App::MemoryPage()
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     ImGui::AlignTextToFramePadding();
-                    ImGui::TextColored(Ui::kDim, "%s", kTypeNames[i]);
+                    ImGui::TextColored(Ui::kDim, "%s", kInspectNames[i]);
                     ImGui::TableSetColumnIndex(1);
                     (void)values;
-                    EditableValue(va, kTypes[i], true, Decode(kTypes[i], b), Ui::kText,
+                    EditableValue(va, kInspect[i], true, Decode(kInspect[i], b), Ui::kText,
                                   signedText[i][0] ? signedText[i] : nullptr);
                     ImGui::TableSetColumnIndex(2);
                     char tip[48];
-                    snprintf(tip, sizeof(tip), "Watch it as %s", kTypeNames[i]);
+                    snprintf(tip, sizeof(tip), "Watch it as %s", kInspectNames[i]);
                     if (Ui::IconButton("w", ICON_EYE, tip))
-                        AddWatch(va, kTypes[i], "");
+                        AddWatch(va, kInspect[i], "");
                     ImGui::PopID();
                 }
                 ImGui::EndTable();
@@ -1167,6 +1322,43 @@ void App::MemoryPage()
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
+}
+
+void App::StartFind()
+{
+    const std::vector<uint8_t> pattern = FindPattern(m_findMode, m_findText);
+    m_findHits.clear();
+    m_findAt = -1;
+    if (pattern.empty())
+    {
+        m_findNote = m_findMode == 2 ? "Type bytes as hex digits in pairs, like 5A 45 4C." : "Type something to find.";
+        return;
+    }
+    m_findNote.clear();
+    m_findLength = static_cast<uint32_t>(pattern.size());
+    const Azahar *az = &m_az;
+    m_findJob = std::async(std::launch::async, [az, pattern] {
+        return FindBytes(*az, {{0x00100000, 0x40000000}}, pattern.data(), pattern.size(), 1000);
+    });
+}
+
+void App::PollFind()
+{
+    if (!m_findJob.valid() || m_findJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return;
+    m_findHits = m_findJob.get();
+    if (m_findHits.empty())
+    {
+        m_findNote = "Not found.";
+        return;
+    }
+    char note[64];
+    snprintf(note, sizeof(note), "%zu%s found", m_findHits.size(), m_findHits.size() >= 1000 ? " (the first)" : "");
+    m_findNote = note;
+    m_findAt = 0;
+    m_viewAddr = m_findHits[0] & ~0xFu;
+    snprintf(m_viewText, sizeof(m_viewText), "%08X", m_viewAddr);
+    m_selected = static_cast<int>(m_findHits[0] - m_viewAddr);
 }
 
 // ------------------------------------------------------------------ Find pointers
@@ -1222,7 +1414,7 @@ void App::PointersPage()
     ImGui::SameLine(0, Em(1.0f));
     Ui::Label("Size");
     ImGui::SetNextItemWidth(Em(6.5f));
-    ImGui::Combo("##ptype", &m_ptrType, kTypeNames, 4);
+    ImGui::Combo("##ptype", &m_ptrType, kTypeNames, kTypeCount);
 
     Ui::Label("Levels", Em(4.8f));
     ImGui::SetNextItemWidth(Em(4.5f));
@@ -1400,6 +1592,8 @@ void App::GuidePage()
     Ui::Step(2, "Change the number in the game, type the new value and press Next scan. Repeat until a few addresses "
                 "are left.");
     Ui::Step(3, "Press the eye on them to watch them, and check they follow the game.");
+    Ui::Hint("A number that can go below zero needs a signed size. To find text, like a name, use Find in Browse "
+             "memory.");
     Ui::EndCard();
     ImGui::Dummy(ImVec2(0, Em(0.3f)));
 
@@ -1407,8 +1601,9 @@ void App::GuidePage()
     Ui::Heading(ICON_EYE "   Find something you can't see");
     Ui::Hint("A flag, a boss beaten, a door opened.");
     Ui::Step(1, "Start with Find: Unknown (compare later), 1 byte.");
-    Ui::Step(2, "Do the thing, then keep the ones that Changed. Wait or do something unrelated, then keep the ones "
-                "that are Unchanged. Repeat.");
+    Ui::Step(2, "Do the thing, then keep the ones that Changed (for a flag, \"A bit turned on\"). Wait or do "
+                "something unrelated, then keep the ones that are Unchanged. Repeat; Undo steps back if a scan went "
+                "wrong.");
     Ui::Step(3, "Or use the save: games usually record exactly these things (below).");
     Ui::EndCard();
     ImGui::Dummy(ImVec2(0, Em(0.3f)));
@@ -1509,9 +1704,9 @@ void App::WatchPanel()
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, Em(12.5f));
-        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, Em(4.5f));
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
-        ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, Em(6.5f));
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, Em(4.6f));
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Em(6.6f));
+        ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, Em(6.0f));
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Em(11.6f));
         ImGui::TableHeadersRow();
         for (int i = 0; i < static_cast<int>(m_watches.size()); i++)
@@ -1549,7 +1744,12 @@ void App::WatchPanel()
                 Ui::TextMono(Hex32(w.va).c_str());
             ImGui::TableSetColumnIndex(2);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(Ui::kDim, "%s", VTypeName(w.type));
+            // (A signed size shortly, with a plus-minus sign, so the names keep their room.)
+            static const char *const kShort[] = {"1 byte", "2 bytes", "4 bytes", "Float",
+                                                 "1 byte \xC2\xB1", "2 bytes \xC2\xB1", "4 bytes \xC2\xB1"};
+            ImGui::TextColored(Ui::kDim, "%s", kShort[static_cast<int>(w.type)]);
+            if (VSigned(w.type) && ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s: it can go below zero", VTypeName(w.type));
             ImGui::TableSetColumnIndex(3);
             const bool openEdit = test.edit == i && !m_testEdited && w.haveLast;
             m_testEdited |= openEdit;
@@ -1758,7 +1958,7 @@ void App::AddPopup()
         ImGui::TextColored(Ui::kDim, "Size");
         ImGui::TableSetColumnIndex(1);
         ImGui::SetNextItemWidth(-1);
-        ImGui::Combo("##addtype", &m_addType, kTypeNames, 4);
+        ImGui::Combo("##addtype", &m_addType, kTypeNames, kTypeCount);
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
         ImGui::AlignTextToFramePadding();
@@ -1855,27 +2055,58 @@ void App::LinePopup()
         ImGui::InputInt("##points", &m_linePoints);
         m_linePoints = std::clamp(m_linePoints, 0, 1000);
         row("Unlocks when it");
-        const char *cmps[] = {"is exactly", "is at least"};
+        const char *cmps[] = {"is exactly", "is at least", "has bit"};
         ImGui::SetNextItemWidth(Em(9.0f));
-        ImGui::Combo("##cmp", &m_lineCmp, cmps, 2);
+        ImGui::Combo("##cmp", &m_lineCmp, cmps, 3);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(Em(8.0f));
-        ImGui::InputText("##lvalue", m_lineValue, sizeof(m_lineValue));
+        ImGui::InputTextWithHint("##lvalue", m_lineCmp == 2 ? "0 to 7" : "", m_lineValue, sizeof(m_lineValue));
+        if (m_lineCmp == 2)
+        {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(Ui::kDim, "on");
+        }
         ImGui::EndTable();
     }
 
     std::string line, problem;
     double value = 0;
+    const int bits = VSize(w.type) * 8;
+    const double lowest = VSigned(w.type) ? -std::ldexp(1.0, bits - 1) : 0.0;
+    const double highest = std::ldexp(1.0, VSigned(w.type) ? bits - 1 : bits) - 1;
     if (w.type == VType::F32)
         problem = "Simple lines read whole numbers, not floats. A float needs an rc: condition line (see the guide).";
-    else if (!ParseNumber(m_lineValue, value) || value < 0 || value != std::floor(value))
-        problem = "The value has to be a whole number, 0 or more.";
-    else if (value > (w.type == VType::U8 ? 255.0 : w.type == VType::U16 ? 65535.0 : 4294967295.0))
-        problem = "That value doesn't fit in this size.";
+    else if (m_lineCmp == 2 && (!ParseNumber(m_lineValue, value) || value < 0 || value != std::floor(value) || value >= bits))
+        problem = "Type the bit's number, from 0 to " + std::to_string(bits - 1) + ".";
+    else if (m_lineCmp != 2 && (!ParseNumber(m_lineValue, value) || value != std::floor(value)))
+        problem = "The value has to be a whole number.";
+    else if (m_lineCmp == 1 && VSigned(w.type))
+        problem = "Lines compare values without their sign, so \"is at least\" can't work for a signed value. Use \"is "
+                  "exactly\", or watch it unsigned if it never goes below 0.";
+    else if (m_lineCmp != 2 && (value < lowest || value > highest))
+        problem = value < 0 && !VSigned(w.type) ? "The value has to be 0 or more (or watch it as signed)."
+                                                : "That value doesn't fit in this size.";
     else if (m_lineId[0] == '\0')
         problem = "Give it an ID.";
+    else if (m_lineCmp == 2)
+    {
+        // A bit: rcheevos' 0xM to 0xT read bits 0 to 7 of a byte; bit n of a bigger value is in byte n / 8.
+        const int bit = static_cast<int>(value);
+        const char size[4] = {'0', 'x', static_cast<char>('M' + bit % 8), 0};
+        char b[700];
+        if (w.IsChain())
+            snprintf(b, sizeof(b), "%s rc:%s=1 %s | %s | %d", m_lineId, ChainCondition(w.Chain(), size, bit / 8).c_str(),
+                     m_lineName[0] ? m_lineName : m_lineId, m_lineDesc, m_linePoints);
+        else
+            snprintf(b, sizeof(b), "%s rc:%s%08x=1 %s | %s | %d", m_lineId, size, w.va + bit / 8,
+                     m_lineName[0] ? m_lineName : m_lineId, m_lineDesc, m_linePoints);
+        line = b;
+    }
     else
     {
+        if (value < 0)
+            value += std::ldexp(1.0, bits);     // a signed value as it's stored (lines compare without the sign)
         char b[700];
         if (w.IsChain())    // a condition line: rc:I:<base>_..._<size><last offset><compare><value>
             snprintf(b, sizeof(b), "%s rc:%s%s%.0f %s | %s | %d", m_lineId, ChainCondition(w.Chain(), w.type).c_str(),

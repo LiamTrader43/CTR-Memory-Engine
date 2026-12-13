@@ -28,6 +28,7 @@
 #define ICON_LINK    "\xEE\x9C\x9B"   // U+E71B
 #define ICON_LOCK    "\xEE\x9C\xAE"   // U+E72E
 #define ICON_UNLOCK  "\xEE\x9E\x85"   // U+E785
+#define ICON_UNDO    "\xEE\x9E\xA7"   // U+E7A7
 
 namespace Ui
 {

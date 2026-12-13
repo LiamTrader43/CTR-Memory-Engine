@@ -14,6 +14,9 @@ const char *VTypeName(VType t)
     case VType::U16: return "2 bytes";
     case VType::U32: return "4 bytes";
     case VType::F32: return "Float";
+    case VType::S8: return "1 byte, signed";
+    case VType::S16: return "2 bytes, signed";
+    case VType::S32: return "4 bytes, signed";
     }
     return "";
 }
@@ -33,6 +36,8 @@ const char *CmpName(Cmp c)
     case Cmp::Greater: return "Bigger than";
     case Cmp::Less: return "Smaller than";
     case Cmp::Between: return "Between";
+    case Cmp::BitOn: return "A bit turned on";
+    case Cmp::BitOff: return "A bit turned off";
     }
     return "";
 }
@@ -52,6 +57,13 @@ double Decode(VType t, const uint8_t *p)
         float f;
         std::memcpy(&f, p, 4);
         return f;
+    }
+    case VType::S8: return static_cast<int8_t>(p[0]);
+    case VType::S16: return static_cast<int16_t>(p[0] | p[1] << 8);
+    case VType::S32: {
+        int32_t v;
+        std::memcpy(&v, p, 4);
+        return v;
     }
     }
     return 0;
@@ -104,10 +116,10 @@ namespace
 {
 uint32_t Raw(VType t, const uint8_t *p)
 {
-    switch (t)
+    switch (VSize(t))
     {
-    case VType::U8: return p[0];
-    case VType::U16: return static_cast<uint32_t>(p[0] | p[1] << 8);
+    case 1: return p[0];
+    case 2: return static_cast<uint32_t>(p[0] | p[1] << 8);
     default: {
         uint32_t v;
         std::memcpy(&v, p, 4);
@@ -122,12 +134,17 @@ struct Test
     Cmp cmp;
     double a, b;
     uint32_t mask, ai;      // a as a whole number of this size (so -1 means 0xFF for a byte)
+    uint32_t sign;          // a signed type's sign bit (0: no sign)
 
     Test(VType t, Cmp c, double a_, double b_) : type(t), cmp(c), a(a_), b(b_)
     {
-        mask = t == VType::U8 ? 0xFFu : t == VType::U16 ? 0xFFFFu : 0xFFFFFFFFu;
+        mask = VSize(t) == 1 ? 0xFFu : VSize(t) == 2 ? 0xFFFFu : 0xFFFFFFFFu;
         ai = static_cast<uint32_t>(static_cast<int64_t>(std::llround(a))) & mask;
+        sign = VSigned(t) ? (mask >> 1) + 1 : 0;
     }
+
+    // The raw value as a number: sign-extended for a signed type.
+    int64_t N(uint32_t r) const { return sign ? static_cast<int64_t>(r ^ sign) - static_cast<int64_t>(sign) : r; }
 
     bool operator()(uint32_t rv, uint32_t rp) const
     {
@@ -136,6 +153,8 @@ struct Test
         case Cmp::Unknown: return true;
         case Cmp::Changed: return rv != rp;
         case Cmp::Unchanged: return rv == rp;
+        case Cmp::BitOn: return (rv & ~rp & mask) != 0;
+        case Cmp::BitOff: return (rp & ~rv & mask) != 0;
         default: break;
         }
         if (type == VType::F32)
@@ -159,13 +178,13 @@ struct Test
         switch (cmp)
         {
         case Cmp::Exact: return rv == ai;
-        case Cmp::Increased: return rv > rp;
-        case Cmp::Decreased: return rv < rp;
+        case Cmp::Increased: return N(rv) > N(rp);
+        case Cmp::Decreased: return N(rv) < N(rp);
         case Cmp::IncreasedBy: return ((rv - rp) & mask) == ai;
         case Cmp::DecreasedBy: return ((rp - rv) & mask) == ai;
-        case Cmp::Greater: return static_cast<double>(rv) > a;
-        case Cmp::Less: return static_cast<double>(rv) < a;
-        case Cmp::Between: return static_cast<double>(rv) >= a && static_cast<double>(rv) <= b;
+        case Cmp::Greater: return static_cast<double>(N(rv)) > a;
+        case Cmp::Less: return static_cast<double>(N(rv)) < a;
+        case Cmp::Between: return static_cast<double>(N(rv)) >= a && static_cast<double>(N(rv)) <= b;
         default: return false;
         }
     }
@@ -193,6 +212,23 @@ void Scanner::Reset()
     m_round = 0;
     m_count = 0;
     m_message.clear();
+    m_haveUndo = false;
+    m_undoBlocks.clear();
+    m_undoListed.clear();
+}
+
+void Scanner::Undo()
+{
+    if (!CanUndo())
+        return;
+    m_blocks = std::move(m_undoBlocks);
+    m_listed = std::move(m_undoListed);
+    m_round = m_undoRound;
+    m_count = m_undoCount;
+    m_message.clear();
+    m_haveUndo = false;
+    m_undoBlocks.clear();
+    m_undoListed.clear();
 }
 
 void Scanner::First(const Azahar &az, const std::vector<ScanRange> &ranges, VType type, bool aligned, Cmp cmp, double a, double b)
@@ -209,6 +245,12 @@ void Scanner::Next(const Azahar &az, Cmp cmp, double a, double b)
 {
     if (m_busy || m_round == 0)
         return;
+    // A copy of this scan, to go back to (the next scan changes the blocks in place).
+    m_undoBlocks = m_blocks;
+    m_undoListed = m_listed;
+    m_undoRound = m_round;
+    m_undoCount = m_count;
+    m_haveUndo = true;
     Start(az, {}, cmp, a, b, false);
 }
 

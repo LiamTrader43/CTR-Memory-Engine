@@ -10,8 +10,14 @@
 #include <thread>
 #include <vector>
 
-enum class VType { U8, U16, U32, F32 };
-inline int VSize(VType t) { return t == VType::U8 ? 1 : t == VType::U16 ? 2 : 4; }
+// Value types: whole numbers without a sign, floats, and whole numbers with one (the signed ones were
+// added later, so they come last: watch files and indexes keep their meaning).
+enum class VType { U8, U16, U32, F32, S8, S16, S32 };
+inline int VSize(VType t)
+{
+    return t == VType::U8 || t == VType::S8 ? 1 : t == VType::U16 || t == VType::S16 ? 2 : 4;
+}
+inline bool VSigned(VType t) { return t == VType::S8 || t == VType::S16 || t == VType::S32; }
 const char *VTypeName(VType t);
 // Reads a value of this type (little-endian) as a double; also used to show values.
 double Decode(VType t, const uint8_t *p);
@@ -34,6 +40,8 @@ enum class Cmp
     Greater,        // > a
     Less,           // < a
     Between,        // a <= value <= b
+    BitOn,          // next scans: a bit went from 0 to 1 (flags often share a byte)
+    BitOff,         // ... from 1 to 0
 };
 const char *CmpName(Cmp c);
 
@@ -53,6 +61,9 @@ public:
     void Next(const Azahar &az, Cmp cmp, double a, double b);
     void Reset();
     void Poll();                                // call every frame: finishes a scan that ended
+    // Goes back to before the last next scan (one step: what it kept is a copy of the scan before).
+    bool CanUndo() const { return m_haveUndo && !m_busy; }
+    void Undo();
 
     bool Busy() const { return m_busy; }
     float Progress() const;
@@ -83,6 +94,13 @@ private:
     uint64_t m_count = 0;
     std::vector<uint32_t> m_listed;
     std::string m_message;
+
+    // The scan before the last next scan, for Undo().
+    bool m_haveUndo = false;
+    std::vector<Block> m_undoBlocks;
+    int m_undoRound = 0;
+    uint64_t m_undoCount = 0;
+    std::vector<uint32_t> m_undoListed;
 
     std::thread m_thread;
     std::atomic<bool> m_busy{false};

@@ -14,7 +14,7 @@ It changes the game's memory only when you change a value yourself, and it never
 
 Look for a number the game keeps, like lives, coins or a timer. Search for its value, change it in the game, and search again until only a few addresses are left. For things you can't see, such as a flag or a boss beaten, start from **Unknown** and keep the addresses that **Changed** or stayed **Unchanged**. Every result shows its value live, and one click adds it to the watch list.
 
-You choose what to search (code and static data, heap, linear memory, or everything), the value's size (1, 2 or 4 bytes, or a float), and how to compare it: equals, changed, went up or down (by a given amount), bigger, smaller or between.
+You choose what to search (code and static data, heap, linear memory, or everything), the value's size (1, 2 or 4 bytes, signed for numbers that can go below zero, or a float), and how to compare it: equals, changed, went up or down (by a given amount), bigger, smaller or between. For flags, which often share a byte with other flags, **A bit turned on** and **A bit turned off** keep the bytes where one did, and the results show which bits changed. **Undo** takes back the last scan if you changed the game at the wrong moment.
 
 ### Compare saves
 
@@ -29,6 +29,8 @@ While CTR Memory Engine is open, it keeps a copy of the game's save every time t
 <img src="assets/screenshots/browse-memory.png" alt="Browse memory at 0x00587990 in Ocarina of Time 3D: a hex view with column numbers and text, the byte at 0x0058799A selected, and a side panel with its value as 1, 2 and 4 bytes and as a float, each with a watch button, and its bits shown as eight boxes" width="100%">
 
 See the memory at any 3DS address. Bytes light up when they change, and the panel on the side shows the values and bits that start at the selected byte, ready to watch or change.
+
+**Find** looks through all of the game's memory for text, such as a player name or a save's magic word like `ZELDAZ`, in plain or UTF-16 text, or for hex bytes like `5A 45 4C`. It shows the first match outlined and steps through the rest.
 
 ### Change values
 
@@ -50,7 +52,7 @@ Give Find pointers an address (the link button in the watch list sends one there
 
 <img src="assets/screenshots/definitions-line.png" alt="The definitions-line maker for the watched max health address: ID HEART_OF_GOLD, name Heart of Gold, description Have 20 heart containers, 10 points, unlocks when it is at least 320; below it the finished line, HEART_OF_GOLD 0x0058799A 2 >=320 Heart of Gold | Have 20 heart containers. | 10, with a Copy button" width="100%">
 
-The watch list stays at the bottom of the window, whatever you're doing. Values flash when they change, and you can rename entries to keep track of what they are. The **{ }** button turns a watched address or pointer chain into a ready-made line for the game's `definitions.txt`: give it a name, a description, points and the value that unlocks it, then copy it.
+The watch list stays at the bottom of the window, whatever you're doing. Values flash when they change, and you can rename entries to keep track of what they are. The **{ }** button turns a watched address or pointer chain into a ready-made line for the game's `definitions.txt`: give it a name, a description, points and the value that unlocks it, then copy it. For a flag, choose **has bit** and the bit's number: the line checks just that bit (`rc:0xP0058884a=1` for bit 3).
 
 ## Getting started
 
@@ -137,7 +139,7 @@ cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
 ```
 
-`build\Release\CTR-Memory-Engine.exe` is the app. `cmecheck.exe` runs the same code from a console (`cmecheck status`, `read`, `write`, `follow`, `scan`, `pointers`, `saves`, `findsave`, `tables`), for testing against a running Azahar.
+`build\Release\CTR-Memory-Engine.exe` is the app. `cmecheck.exe` runs the same code from a console (`cmecheck status`, `read`, `write`, `follow`, `scan`, `pointers`, `saves`, `findsave`, `tables`, and `selftest`, which checks the scanner against the running game), for testing against a running Azahar.
 
 ## Credits
 

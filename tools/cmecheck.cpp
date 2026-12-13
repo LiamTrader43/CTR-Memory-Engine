@@ -9,6 +9,8 @@
 //   cmecheck write <address> <u8|u16|u32|f32> <value>     writes a value into the game, then reads it back
 //   cmecheck follow <address> <type> <seconds> [value]     the value's changes for a while; with a value, held
 //                                                          there (frozen) meanwhile, as the watch list's lock
+//   cmecheck selftest <address>   signed sizes, bit comparisons, undo and finding bytes, with values written at an
+//                                 address the game leaves alone (8 bytes there, put back afterwards)
 #include "azahar.h"
 #include "memsearch.h"
 #include "pointers.h"
@@ -16,6 +18,7 @@
 #include "scanner.h"
 #include "util.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -39,7 +42,8 @@ bool WaitReady(Azahar &az, int seconds)
 
 VType TypeOf(const std::string &t)
 {
-    return t == "f32" ? VType::F32 : t == "u32" ? VType::U32 : t == "u16" ? VType::U16 : VType::U8;
+    return t == "f32" ? VType::F32 : t == "u32" ? VType::U32 : t == "u16" ? VType::U16 : t == "s8" ? VType::S8
+           : t == "s16" ? VType::S16 : t == "s32" ? VType::S32 : VType::U8;
 }
 
 uint32_t Number(const char *s)
@@ -166,6 +170,110 @@ int main(int argc, char **argv)
                FormatValue(t, Decode(t, bytes)).c_str(), wrote ? 1 : 0, back ? FormatValue(t, Decode(t, after)).c_str() : "unreadable",
                back && std::memcmp(after, bytes, VSize(t)) == 0 ? "the same" : "NOT the same");
     }
+    else if (cmd == "selftest" && argc >= 3)
+    {
+        const uint32_t va = Number(argv[2]);
+        const std::vector<ScanRange> page = {{va & ~0xFFFu, (va & ~0xFFFu) + 0x1000}};
+        uint8_t saved[8];
+        if (!az.Read(va, saved, 8))
+        {
+            puts("can't read there");
+            return 1;
+        }
+        int fails = 0, checks = 0;
+        auto check = [&](bool ok, const char *what) {
+            checks++;
+            fails += !ok;
+            printf("  %s  %s\n", ok ? "ok  " : "FAIL", what);
+        };
+        auto put = [&](uint8_t v) { az.Write(va, &v, 1); };
+        auto run = [&](Scanner &s) {
+            while (s.Busy())
+            {
+                Sleep(5);
+                s.Poll();
+            }
+        };
+        auto kept = [&](const Scanner &s) {
+            return std::find(s.Listed().begin(), s.Listed().end(), va) != s.Listed().end();
+        };
+        // Signed: 1 to -1 went down as 1 byte signed, up as 1 byte without a sign.
+        for (VType t : {VType::S8, VType::U8})
+        {
+            Scanner s;
+            put(1);
+            s.First(az, page, t, true, Cmp::Unknown, 0, 0);
+            run(s);
+            put(0xFF);
+            s.Next(az, Cmp::Decreased, 0, 0);
+            run(s);
+            check(kept(s) == (t == VType::S8), t == VType::S8 ? "s8: 1 -> -1 went down" : "u8: 1 -> 255 didn't go down");
+        }
+        {
+            Scanner s;
+            put(0xFE);      // -2
+            s.First(az, page, VType::S8, true, Cmp::Between, -5, 0);
+            run(s);
+            check(kept(s), "s8: -2 is between -5 and 0");
+            s.First(az, page, VType::S8, true, Cmp::Exact, -2, 0);
+            run(s);
+            check(kept(s), "s8: -2 equals -2");
+            s.First(az, page, VType::U8, true, Cmp::Greater, 200, 0);
+            run(s);
+            check(kept(s), "u8: 254 is bigger than 200");
+            s.First(az, page, VType::S8, true, Cmp::Greater, 200, 0);
+            run(s);
+            check(!kept(s), "s8: -2 isn't bigger than 200");
+            uint8_t b[2] = {0xFE, 0xFF};
+            check(Decode(VType::S8, b) == -2 && Decode(VType::S16, b) == -2 && Decode(VType::U16, b) == 65534, "decoding -2");
+            uint8_t e[4];
+            std::string why;
+            check(EncodeValue(VType::S16, "-2", e, &why) && e[0] == 0xFE && e[1] == 0xFF, "encoding -2 as 2 bytes");
+        }
+        // Bits: one turning on, then nothing; undo goes back a step.
+        {
+            Scanner s;
+            put(0x01);
+            s.First(az, page, VType::U8, true, Cmp::Unknown, 0, 0);
+            run(s);
+            put(0x09);
+            s.Next(az, Cmp::BitOn, 0, 0);
+            run(s);
+            check(kept(s), "bit 3 turned on: kept by \"A bit turned on\"");
+            const uint64_t afterOn = s.Count();
+            s.Next(az, Cmp::BitOff, 0, 0);
+            run(s);
+            check(!kept(s), "nothing turned off since: dropped by \"A bit turned off\"");
+            check(s.CanUndo(), "undo offered");
+            s.Undo();
+            check(kept(s) && s.Count() == afterOn && s.Round() == 2 && !s.CanUndo(), "undo: back to the scan before, one step");
+            put(0x08);
+            s.Next(az, Cmp::BitOff, 0, 0);
+            run(s);
+            check(kept(s), "bit 0 turned off: kept by \"A bit turned off\"");
+            Scanner t;
+            put(0x10);
+            t.First(az, page, VType::U8, true, Cmp::Unknown, 0, 0);
+            run(t);
+            put(0x30);
+            t.Next(az, Cmp::BitOff, 0, 0);
+            run(t);
+            check(!kept(t), "0x10 -> 0x30: no bit turned off");
+        }
+        // Finding bytes, anywhere in memory.
+        {
+            const uint8_t mark[8] = {'C', 'M', 'E', 'T', 'E', 'S', 'T', '!'};
+            az.Write(va, mark, 8);
+            const auto hits = FindBytes(az, {{0x00100000, 0x40000000}}, mark, 8, 1000);
+            check(std::find(hits.begin(), hits.end(), va) != hits.end(), "finding bytes written there");
+            printf("     (%zu matches)\n", hits.size());
+        }
+        az.Write(va, saved, 8);
+        uint8_t back[8];
+        check(az.Read(va, back, 8) && std::memcmp(back, saved, 8) == 0, "the 8 bytes put back");
+        printf("%d checks, %d failed\n", checks, fails);
+        return fails ? 1 : 0;
+    }
     else if (cmd == "follow" && argc >= 5)
     {
         const uint32_t va = Number(argv[2]);
@@ -214,7 +322,7 @@ int main(int argc, char **argv)
     else if (cmd == "scan" && argc >= 4)
     {
         const std::string t = argv[2];
-        const VType type = t == "u32" ? VType::U32 : t == "u16" ? VType::U16 : VType::U8;
+        const VType type = TypeOf(t);
         Scanner scan;
         const DWORD start = GetTickCount();
         scan.First(az, kRanges, type, true, Cmp::Exact, Number(argv[3]), 0);
