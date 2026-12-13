@@ -16,6 +16,10 @@ const char *VTypeName(VType t);
 // Reads a value of this type (little-endian) as a double; also used to show values.
 double Decode(VType t, const uint8_t *p);
 std::string FormatValue(VType t, double v);
+// The value typed in `text` as this type's little-endian bytes (VSize(t) of them), for writing it.
+// Whole numbers for the integer types, from the signed type's lowest to the largest unsigned one (so
+// -1 as 1 byte is 0xFF); 0x... is hex. False, with why, if it isn't one.
+bool EncodeValue(VType t, const std::string &text, uint8_t *out, std::string *why);
 
 enum class Cmp
 {

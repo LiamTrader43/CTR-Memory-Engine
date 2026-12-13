@@ -6,6 +6,9 @@
 //   cmecheck findsave <file> <offset>   where that save file's byte at <offset> is in memory
 //   cmecheck dump <address> <bytes> <file>, cmecheck tables (every candidate page table)
 //   cmecheck pointers <address> [levels] [largest offset]   pointer chains from static data to an address
+//   cmecheck write <address> <u8|u16|u32|f32> <value>     writes a value into the game, then reads it back
+//   cmecheck follow <address> <type> <seconds> [value]     the value's changes for a while; with a value, held
+//                                                          there (frozen) meanwhile, as the watch list's lock
 #include "azahar.h"
 #include "memsearch.h"
 #include "pointers.h"
@@ -34,6 +37,11 @@ bool WaitReady(Azahar &az, int seconds)
     return az.State() == AzState::Ready;
 }
 
+VType TypeOf(const std::string &t)
+{
+    return t == "f32" ? VType::F32 : t == "u32" ? VType::U32 : t == "u16" ? VType::U16 : VType::U8;
+}
+
 uint32_t Number(const char *s)
 {
     double v = 0;
@@ -46,7 +54,8 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        puts("usage: cmecheck status | read <address> [bytes] | scan <u8|u16|u32> <value> | saves | findsave <file> <offset>");
+        puts("usage: cmecheck status | read <address> [bytes] | scan <u8|u16|u32> <value> | saves | findsave <file> <offset>\n"
+             "       | write <address> <u8|u16|u32|f32> <value> | follow <address> <type> <seconds> [value to hold]");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -137,6 +146,61 @@ int main(int argc, char **argv)
                 printf(" %02X", b[j]);
             printf("\n");
         }
+    }
+    else if (cmd == "write" && argc >= 5)
+    {
+        const uint32_t va = Number(argv[2]);
+        const VType t = TypeOf(argv[3]);
+        uint8_t before[4] = {}, bytes[4] = {}, after[4] = {};
+        std::string why;
+        if (!EncodeValue(t, argv[4], bytes, &why))
+        {
+            printf("not a value: %s\n", why.c_str());
+            return 1;
+        }
+        const bool read = az.Read(va, before, VSize(t));
+        const bool wrote = az.Write(va, bytes, VSize(t));
+        const bool back = az.Read(va, after, VSize(t));
+        printf("can write %d; %s %s: %s -> wrote %s (%d) -> reads %s, %s\n", az.CanWrite() ? 1 : 0, Hex32(va).c_str(),
+               VTypeName(t), read ? FormatValue(t, Decode(t, before)).c_str() : "unreadable",
+               FormatValue(t, Decode(t, bytes)).c_str(), wrote ? 1 : 0, back ? FormatValue(t, Decode(t, after)).c_str() : "unreadable",
+               back && std::memcmp(after, bytes, VSize(t)) == 0 ? "the same" : "NOT the same");
+    }
+    else if (cmd == "follow" && argc >= 5)
+    {
+        const uint32_t va = Number(argv[2]);
+        const VType t = TypeOf(argv[3]);
+        const int ms = static_cast<int>(Number(argv[4])) * 1000;
+        uint8_t hold[4] = {};
+        const bool holding = argc >= 6 && EncodeValue(t, argv[5], hold, nullptr);
+        uint8_t last[4] = {}, now[4];
+        bool have = false;
+        int changes = 0, rewrites = 0;
+        const DWORD start = GetTickCount();
+        while (static_cast<int>(GetTickCount() - start) < ms)
+        {
+            if (az.Read(va, now, VSize(t)))
+            {
+                if (holding && std::memcmp(now, hold, VSize(t)) != 0)
+                {
+                    rewrites++;     // the game changed it: put it back
+                    az.Write(va, hold, VSize(t));
+                }
+                if (!have || std::memcmp(now, last, VSize(t)) != 0)
+                {
+                    if (have)
+                        changes++;
+                    if (changes < 12 || !have)
+                        printf("  %6lu ms: %s\n", static_cast<unsigned long>(GetTickCount() - start), FormatValue(t, Decode(t, now)).c_str());
+                    std::memcpy(last, now, 4);
+                    have = true;
+                }
+            }
+            Sleep(10);
+        }
+        az.Read(va, now, VSize(t));
+        printf("%s %s over %d s: %d changes seen%s, now %s\n", Hex32(va).c_str(), VTypeName(t), ms / 1000, changes,
+               holding ? (", " + std::to_string(rewrites) + " written back").c_str() : "", FormatValue(t, Decode(t, now)).c_str());
     }
     else if (cmd == "dump" && argc >= 5)
     {

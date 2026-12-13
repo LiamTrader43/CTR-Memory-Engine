@@ -191,6 +191,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
                 app.test.lineValue = Utf8(next());
             else if (a == L"--lineatleast")
                 app.test.lineAtLeast = true;
+            else if (a == L"--set")
+            {
+                const uint32_t va = num(next());
+                const VType t = TypeArg(next());
+                app.test.sets.push_back({va, t, Utf8(next())});
+            }
+            else if (a == L"--freeze")
+                app.test.freeze.push_back(static_cast<int>(num(next())));
+            else if (a == L"--edit")
+                app.test.edit = static_cast<int>(num(next()));
         }
         LocalFree(argv);
         app.test.active = !shot.empty();
@@ -214,7 +224,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
             break;
         if (IsIconic(hwnd))
         {
-            Sleep(20);
+            app.Tick();     // (frozen values still held)
+            Sleep(10);
             continue;
         }
         ImGui_ImplOpenGL3_NewFrame();

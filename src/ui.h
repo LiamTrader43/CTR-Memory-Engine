@@ -26,12 +26,14 @@
 #define ICON_REFRESH "\xEE\x9C\xAC"   // U+E72C
 #define ICON_EDIT    "\xEE\x9C\x8F"   // U+E70F
 #define ICON_LINK    "\xEE\x9C\x9B"   // U+E71B
+#define ICON_LOCK    "\xEE\x9C\xAE"   // U+E72E
+#define ICON_UNLOCK  "\xEE\x9E\x85"   // U+E785
 
 namespace Ui
 {
 // Colours (the accent is 3DS Achievements' gold).
 extern const ImVec4 kAccent, kAccentHover, kAccentText, kGood, kWarn, kBad, kDim, kText, kChanged, kCard, kCardHover,
-    kSidebar, kLine;
+    kSidebar, kLine, kFrozen;
 
 struct FontSet
 {

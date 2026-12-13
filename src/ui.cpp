@@ -22,6 +22,7 @@ const ImVec4 kCard(0.115f, 0.127f, 0.157f, 1.0f);
 const ImVec4 kCardHover(0.14f, 0.155f, 0.19f, 1.0f);
 const ImVec4 kSidebar(0.078f, 0.086f, 0.106f, 1.0f);
 const ImVec4 kLine(0.19f, 0.21f, 0.25f, 1.0f);
+const ImVec4 kFrozen(0.49f, 0.78f, 1.00f, 1.0f);    // a frozen value (125,199,255)
 
 FontSet fonts;
 

@@ -1,4 +1,5 @@
 #include "scanner.h"
+#include "util.h"
 
 #include <algorithm>
 #include <bit>
@@ -64,6 +65,39 @@ std::string FormatValue(VType t, double v)
     else
         snprintf(b, sizeof(b), "%.0f", v);
     return b;
+}
+
+bool EncodeValue(VType t, const std::string &text, uint8_t *out, std::string *why)
+{
+    double v;
+    if (!ParseNumber(text, v) || !std::isfinite(v))
+    {
+        if (why)
+            *why = "That isn't a number.";
+        return false;
+    }
+    if (t == VType::F32)
+    {
+        const float f = static_cast<float>(v);
+        std::memcpy(out, &f, 4);
+        return true;
+    }
+    const int bits = VSize(t) * 8;
+    const double lowest = -std::ldexp(1.0, bits - 1), highest = std::ldexp(1.0, bits) - 1;
+    if (v != std::floor(v) || v < lowest || v > highest)
+    {
+        if (why)
+        {
+            char b[96];
+            snprintf(b, sizeof(b), "%s holds whole numbers from %.0f to %.0f.", VTypeName(t), lowest, highest);
+            *why = b;
+        }
+        return false;
+    }
+    const uint64_t raw = static_cast<uint64_t>(v < 0 ? v + std::ldexp(1.0, bits) : v);
+    for (int i = 0; i < VSize(t); i++)
+        out[i] = static_cast<uint8_t>(raw >> (8 * i));
+    return true;
 }
 
 namespace

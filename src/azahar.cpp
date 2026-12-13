@@ -174,7 +174,12 @@ void Azahar::FindProcess()
         return;
     }
 
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
+    // For writing too (changing values), else only for reading.
+    constexpr DWORD kRead = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE;
+    HANDLE process = OpenProcess(kRead | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
+    m_canWrite = process != nullptr;
+    if (!process)
+        process = OpenProcess(kRead, FALSE, pid);
     if (!process)
     {
         m_state = AzState::CantOpen;
@@ -238,6 +243,7 @@ void Azahar::Detach()
     if (m_process)
         CloseHandle(static_cast<HANDLE>(m_process));
     m_process = nullptr;
+    m_canWrite = false;
     m_pid = 0;
     m_titleId = 0;
     m_logTitle = 0;
@@ -504,6 +510,31 @@ size_t Azahar::ReadRange(uint32_t va, size_t size, uint8_t *out, std::vector<uin
 bool Azahar::Read(uint32_t va, void *out, size_t size) const
 {
     return ReadRange(va, size, static_cast<uint8_t *>(out), nullptr) == size;
+}
+
+bool Azahar::Write(uint32_t va, const void *data, size_t size) const
+{
+    const auto table = Table();
+    const uint64_t end = static_cast<uint64_t>(va) + size;
+    if (!table || !m_process || !m_canWrite || size == 0 || end > static_cast<uint64_t>(kPages) << 12)
+        return false;
+    for (uint64_t p = va >> 12; p <= (end - 1) >> 12; p++)
+        if ((*table)[p] == 0)
+            return false;
+    const uint8_t *from = static_cast<const uint8_t *>(data);
+    for (uint64_t at = va; at < end;)
+    {
+        // A page at a time: pages that follow each other in the game's memory needn't in the emulator's.
+        const uint64_t stop = std::min<uint64_t>(end, ((at >> 12) + 1) << 12);
+        const uint64_t host = (*table)[at >> 12] + (at & 0xFFF);
+        SIZE_T put = 0;
+        if (!WriteProcessMemory(static_cast<HANDLE>(m_process), reinterpret_cast<LPVOID>(host), from + (at - va),
+                                static_cast<SIZE_T>(stop - at), &put) ||
+            put != stop - at)
+            return false;
+        at = stop;
+    }
+    return true;
 }
 
 bool Azahar::Mapped(uint32_t va) const

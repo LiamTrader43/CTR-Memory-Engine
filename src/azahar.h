@@ -1,4 +1,4 @@
-// The running Azahar emulator (or another Citra-family emulator), read from outside, read-only.
+// The running Azahar emulator (or another Citra-family emulator), read (and, when asked, written) from outside.
 //
 // Azahar keeps, for the running game, a page table: one pointer into its own memory for every
 // 4 KB page of the 3DS's address space (null where nothing is mapped). Once that table is found,
@@ -62,6 +62,11 @@ public:
     // 4 KB page touched, 1 = read. Returns the number of bytes read.
     size_t ReadRange(uint32_t va, size_t size, uint8_t *out, std::vector<uint8_t> *pageOk) const;
     bool Mapped(uint32_t va) const;
+    // Writes 3DS memory, as the game would: the emulator runs the game against the same memory. Only if
+    // every page [va, va + size) touches is mapped (else nothing is written); false if Windows refused.
+    bool Write(uint32_t va, const void *data, size_t size) const;
+    // Windows let us write the emulator's memory (it may only let us read it).
+    bool CanWrite() const { return m_canWrite; }
     // Mapped stretches of memory within [from, to).
     std::vector<MemRun> Runs(uint32_t from, uint32_t to) const;
 
@@ -81,6 +86,7 @@ private:
     std::shared_ptr<const std::vector<uint64_t>> Table() const;
 
     void *m_process = nullptr;       // HANDLE
+    bool m_canWrite = false;         // opened for writing too
     uint32_t m_pid = 0;
     std::wstring m_exeName;          // lower case
     std::wstring m_userDir;

@@ -204,6 +204,13 @@ void App::Update()
         for (Watch &w : m_watches)
         {
             w.resolved = w.IsChain() ? ResolveChain(m_az, w.Chain(), w.at) : (w.at = w.va, true);
+            // A frozen value, written back whenever the game changed it.
+            if (w.frozen && w.resolved)
+            {
+                uint8_t there[4];
+                if (m_az.Read(w.at, there, VSize(w.type)) && std::memcmp(there, w.frozenBytes, VSize(w.type)) != 0)
+                    m_az.Write(w.at, w.frozenBytes, VSize(w.type));
+            }
             double v;
             if (!w.resolved || !ReadTyped(m_az, w.at, w.type, v))
             {
@@ -308,6 +315,19 @@ void App::RunTest()
         m_testStarted = true;
         for (size_t i = 0; i < test.watches.size(); i++)
             AddWatch(test.watches[i].first, test.watches[i].second, i < test.watchNames.size() ? test.watchNames[i] : "");
+        for (const TestPlan::Set &s : test.sets)
+        {
+            uint8_t bytes[4];
+            std::string why;
+            if (EncodeValue(s.type, s.value, bytes, &why))
+                WriteValue(s.va, s.type, bytes);
+            else
+                Note(why, true);
+        }
+        Update();
+        for (int n : test.freeze)
+            if (n >= 0 && n < static_cast<int>(m_watches.size()))
+                Freeze(m_watches[n], true);
         if (test.memory)
             ShowInMemory(test.memory);
         if (test.line >= 0 && test.line < static_cast<int>(m_watches.size()))
@@ -492,7 +512,7 @@ void App::Sidebar()
     if (ImGui::GetCursorPosY() < bottom)
         ImGui::SetCursorPosY(bottom);
     ImGui::PushTextWrapPos(ImGui::GetWindowWidth() - Em(0.9f));
-    ImGui::TextColored(Ui::kDim, "Reads a game running in Azahar. Never changes it.");
+    ImGui::TextColored(Ui::kDim, "Reads and changes a game running in Azahar.");
     ImGui::PopTextWrapPos();
     ImGui::TextColored(ImVec4(0.40f, 0.43f, 0.50f, 1.0f), "Version 0.1.0");
 }
@@ -680,13 +700,7 @@ void App::SearchPage()
                 const bool haveNow = ReadTyped(m_az, va, t, cur);
                 const bool haveLast = m_scan.LastValue(va, last);
                 ImGui::TableSetColumnIndex(1);
-                if (haveNow)
-                {
-                    const ImVec4 c = haveLast && cur != last ? Ui::kChanged : Ui::kText;
-                    Ui::TextMono(FormatValue(t, cur).c_str(), &c);
-                }
-                else
-                    ImGui::TextColored(Ui::kDim, "unreadable");
+                EditableValue(va, t, haveNow, cur, haveLast && cur != last ? Ui::kChanged : Ui::kText);
                 ImGui::TableSetColumnIndex(2);
                 if (haveLast)
                     Ui::TextMono(FormatValue(t, last).c_str(), &Ui::kDim);
@@ -948,7 +962,7 @@ void App::MemoryPage()
 {
     Ui::Title(ICON_CHIP, "Browse memory",
               "The game's memory at any 3DS address. Bytes light up when they change; click one to see the values "
-              "that start there.");
+              "that start there, and click a value or a bit to change it in the game.");
     ConnectionNotice();
 
     auto go = [&] {
@@ -1100,10 +1114,9 @@ void App::MemoryPage()
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextColored(Ui::kDim, "%s", kTypeNames[i]);
                     ImGui::TableSetColumnIndex(1);
-                    ImGui::AlignTextToFramePadding();
-                    Ui::TextMono(values[i]);
-                    if (signedText[i][0] && ImGui::IsItemHovered())
-                        ImGui::SetTooltip("%s", signedText[i]);
+                    (void)values;
+                    EditableValue(va, kTypes[i], true, Decode(kTypes[i], b), Ui::kText,
+                                  signedText[i][0] ? signedText[i] : nullptr);
                     ImGui::TableSetColumnIndex(2);
                     char tip[48];
                     snprintf(tip, sizeof(tip), "Watch it as %s", kTypeNames[i]);
@@ -1113,9 +1126,9 @@ void App::MemoryPage()
                 }
                 ImGui::EndTable();
             }
-            // The byte's bits, 7 to 0.
+            // The byte's bits, 7 to 0: a click turns one on or off in the game.
             ImGui::Dummy(ImVec2(0, Em(0.2f)));
-            ImGui::TextColored(Ui::kDim, "Bits 7 to 0");
+            ImGui::TextColored(Ui::kDim, m_az.CanWrite() ? "Bits 7 to 0 (click one to flip it)" : "Bits 7 to 0");
             const ImVec2 at = ImGui::GetCursorScreenPos();
             const float box = Em(1.15f), space = Em(0.25f);
             ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -1124,13 +1137,30 @@ void App::MemoryPage()
                 const int k = 7 - bit;
                 const ImVec2 p(at.x + k * (box + space) + (k >= 4 ? space : 0), at.y);
                 const bool on = (b[0] >> bit) & 1;
+                ImGui::SetCursorScreenPos(p);
+                ImGui::PushID(bit);
+                ImGui::BeginDisabled(!m_az.CanWrite());
+                const bool flip = ImGui::InvisibleButton("bit", ImVec2(box, box));
+                ImGui::EndDisabled();
+                const bool hover = ImGui::IsItemHovered();
+                ImGui::PopID();
+                if (hover && m_az.CanWrite())
+                    ImGui::SetTooltip("Bit %d: click to turn it %s in the game", bit, on ? "off" : "on");
+                if (flip)
+                {
+                    const uint8_t flipped = static_cast<uint8_t>(b[0] ^ (1u << bit));
+                    WriteValue(va, VType::U8, &flipped);
+                }
                 dl->AddRectFilled(p, ImVec2(p.x + box, p.y + box), Ui::Col(on ? Ui::kAccent : ImVec4(0.2f, 0.22f, 0.27f, 1.0f)),
                                   Em(0.25f));
+                if (hover && m_az.CanWrite())
+                    dl->AddRect(p, ImVec2(p.x + box, p.y + box), Ui::Col(Ui::kText, 0.8f), Em(0.25f));
                 const char *digit = on ? "1" : "0";
                 const ImVec2 ds = ImGui::CalcTextSize(digit);
                 dl->AddText(ImVec2(p.x + (box - ds.x) * 0.5f, p.y + (box - ds.y) * 0.5f),
                             Ui::Col(on ? Ui::kAccentText : Ui::kDim), digit);
             }
+            ImGui::SetCursorScreenPos(at);
             ImGui::Dummy(ImVec2(8 * (box + space) + space, box));
         }
     }
@@ -1357,7 +1387,8 @@ void App::GuidePage()
 {
     Ui::Title(ICON_HELP, "Guide",
               "CTR Memory Engine reads the memory of a game running in Azahar and shows it by the addresses the 3DS "
-              "uses: the same ones the 3DS Achievements tracker reads. It never changes the game.");
+              "uses: the same ones the 3DS Achievements tracker reads. It changes the game's memory only when you "
+              "change a value.");
     const float width = std::min(ImGui::GetContentRegionAvail().x, Em(50.0f));
     ImGui::BeginChild("guide", ImVec2(width, 0), ImGuiChildFlags_AutoResizeY);
 
@@ -1388,6 +1419,19 @@ void App::GuidePage()
     Ui::Step(2, "Do the thing, then save again.");
     Ui::Step(3, "In Compare saves, pick the two copies. The bytes that changed show where the game records it.");
     Ui::Step(4, "Find in memory gives that byte's 3DS address, which changes as you play, not only when you save.");
+    Ui::EndCard();
+    ImGui::Dummy(ImVec2(0, Em(0.3f)));
+
+    Ui::BeginCard("change");
+    Ui::Heading(ICON_EDIT "   Test what an address does");
+    Ui::Hint("Change it and watch the game: the quickest way to be sure an address is the right one.");
+    Ui::Step(1, "Click a value in the watch list, a search result or Browse memory, type a new one and press Enter. "
+                "The game uses it straight away. In Browse memory, click a bit to flip it.");
+    Ui::Step(2, "Press the lock on a watched value to freeze it: it's written back whenever the game changes it. "
+                "Keep a counter from running out, or hold a flag on to see what it opens.");
+    Ui::Step(3, "Press the lock again to let it go.");
+    Ui::Hint("A save made after a change keeps it, so back up the save first. Changing the game's code (rather than "
+             "its data) may not take effect: Azahar translates code before it runs it.");
     Ui::EndCard();
     ImGui::Dummy(ImVec2(0, Em(0.3f)));
 
@@ -1430,6 +1474,17 @@ void App::WatchPanel()
     Ui::Heading("Watch list");
     ImGui::SameLine();
     ImGui::TextColored(Ui::kDim, "%zu", m_watches.size());
+    // What the last change of a value did (for a few seconds).
+    if (!m_note.empty() && Ms() - m_noteAt < 6000)
+    {
+        ImGui::SameLine(0, Em(1.2f));
+        ImGui::TextColored(m_noteBad ? Ui::kBad : Ui::kGood, "%s  %s", m_noteBad ? ICON_WARN : ICON_CHECK, m_note.c_str());
+    }
+    else if (m_az.State() == AzState::Ready && !m_az.CanWrite())
+    {
+        ImGui::SameLine(0, Em(1.2f));
+        ImGui::TextColored(Ui::kDim, "Values can't be changed: Windows only lets this program read Azahar.");
+    }
     ImGui::SameLine(ImGui::GetContentRegionMax().x - Em(8.5f));
     if (ImGui::Button(ICON_ADD "   Add address", ImVec2(Em(8.5f), 0)))
         ImGui::OpenPopup("add");
@@ -1439,7 +1494,8 @@ void App::WatchPanel()
     {
         ImGui::Dummy(ImVec2(0, Em(0.2f)));
         Ui::Hint("Nothing here yet. Press the eye on a search result, a changed save byte or a byte in Browse "
-                 "memory, or add an address yourself.");
+                 "memory, or add an address yourself. Click a value to change it in the game, or press the lock to "
+                 "freeze it.");
         return;
     }
 
@@ -1456,7 +1512,7 @@ void App::WatchPanel()
         ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, Em(4.5f));
         ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, Em(7.0f));
         ImGui::TableSetupColumn("Hex", ImGuiTableColumnFlags_WidthFixed, Em(6.5f));
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Em(9.3f));
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Em(11.6f));
         ImGui::TableHeadersRow();
         for (int i = 0; i < static_cast<int>(m_watches.size()); i++)
         {
@@ -1466,6 +1522,8 @@ void App::WatchPanel()
             const float flash = Flash(w.changedAt, now);
             if (flash > 0)
                 ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, Ui::Col(Ui::kAccent, 0.10f * flash));
+            else if (w.frozen)
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, Ui::Col(Ui::kFrozen, 0.07f));
             ImGui::TableSetColumnIndex(0);
             char name[96];
             snprintf(name, sizeof(name), "%s", w.name.c_str());
@@ -1493,19 +1551,25 @@ void App::WatchPanel()
             ImGui::AlignTextToFramePadding();
             ImGui::TextColored(Ui::kDim, "%s", VTypeName(w.type));
             ImGui::TableSetColumnIndex(3);
-            ImGui::AlignTextToFramePadding();
-            if (w.haveLast)
-            {
-                const ImVec4 c = FlashColour(w.changedAt, now);
-                Ui::TextMono(FormatValue(w.type, w.last).c_str(), &c);
-            }
-            else
-                ImGui::TextColored(Ui::kDim, "unreadable");
+            const bool openEdit = test.edit == i && !m_testEdited && w.haveLast;
+            m_testEdited |= openEdit;
+            EditableValue(w.at, w.type, w.haveLast && w.resolved, w.last,
+                          w.frozen ? Ui::kFrozen : FlashColour(w.changedAt, now), w.frozen ? "It's frozen at this value." : nullptr,
+                          openEdit);
             ImGui::TableSetColumnIndex(4);
             ImGui::AlignTextToFramePadding();
             if (w.haveLast)
                 Ui::TextMono(HexOf(w.type, w.last).c_str(), &Ui::kDim);
             ImGui::TableSetColumnIndex(5);
+            ImGui::BeginDisabled(!m_az.CanWrite() || (!w.frozen && !(w.haveLast && w.resolved)));
+            ImGui::PushStyleColor(ImGuiCol_Text, w.frozen ? Ui::kFrozen : Ui::kText);
+            if (Ui::IconButton("f", w.frozen ? ICON_LOCK : ICON_UNLOCK,
+                               w.frozen ? "Frozen: written back whenever the game changes it. Click to let it go."
+                                        : "Freeze it at this value: written back whenever the game changes it"))
+                Freeze(w, !w.frozen);
+            ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
             if (Ui::IconButton("l", ICON_CODE, "Make a line for definitions.txt"))
                 OpenLine(i);
             ImGui::SameLine();
@@ -1528,6 +1592,141 @@ void App::WatchPanel()
         m_watches.erase(m_watches.begin() + remove);
         SaveWatches();
     }
+}
+
+// A value the game can be given: shown as text; a click on it opens a box, and Enter writes what's typed
+// (Esc, or clicking elsewhere, leaves it as it was). Not changeable while it can't be read, or while
+// Windows only lets us read the emulator. `more`: a line for its tooltip. `open`: open the box now.
+bool App::EditableValue(uint32_t va, VType t, bool have, double value, const ImVec4 &colour, const char *more, bool open)
+{
+    ImGui::PushID("value");
+    const ImGuiID id = ImGui::GetID("box");
+    const bool canEdit = have && m_az.CanWrite();
+    bool wrote = false;
+    if (open && canEdit)
+    {
+        m_editId = id;
+        snprintf(m_editText, sizeof(m_editText), "%s", FormatValue(t, value).c_str());
+        m_editFocus = true;
+    }
+    if (m_editId == id && canEdit)
+    {
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (m_editFocus)
+        {
+            ImGui::SetKeyboardFocusHere();
+            m_editFocus = false;
+        }
+        ImGui::PushFont(Ui::fonts.mono, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_Border, Ui::kAccent);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+        const bool enter = ImGui::InputText("##box", m_editText, sizeof(m_editText),
+                                            ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Enter: change it in the game   Esc: leave it");
+        if (enter)
+        {
+            uint8_t bytes[4];
+            std::string why;
+            if (!EncodeValue(t, m_editText, bytes, &why))
+            {
+                Note(why, true);
+                m_editFocus = true;     // (still open, to fix it)
+            }
+            else
+            {
+                wrote = WriteValue(va, t, bytes);
+                m_editId = 0;
+            }
+        }
+        else if (ImGui::IsItemDeactivated())
+            m_editId = 0;
+    }
+    else
+    {
+        // The value, and over its cell a button to open the box.
+        const ImVec2 cell = ImGui::GetCursorScreenPos();
+        const float width = ImGui::GetContentRegionAvail().x;
+        ImGui::AlignTextToFramePadding();
+        if (have)
+            Ui::TextMono(FormatValue(t, value).c_str(), &colour);
+        else
+            ImGui::TextColored(Ui::kDim, "unreadable");
+        if (canEdit)
+        {
+            ImGui::SetCursorScreenPos(cell);
+            if (ImGui::InvisibleButton("##open", ImVec2(width, ImGui::GetFrameHeight())))
+            {
+                m_editId = id;
+                snprintf(m_editText, sizeof(m_editText), "%s", FormatValue(t, value).c_str());
+                m_editFocus = true;
+            }
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+                ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                                    Ui::Col(Ui::kAccent, 0.55f), Em(0.25f));
+                if (more)
+                    ImGui::SetTooltip("Click to change it in the game\n%s", more);
+                else
+                    ImGui::SetTooltip("Click to change it in the game");
+            }
+        }
+        else if (have && more && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", more);
+    }
+    ImGui::PopID();
+    return wrote;
+}
+
+// Writes a value into the game. A frozen value it overlaps keeps the new bytes, or it would put back
+// what was there.
+bool App::WriteValue(uint32_t va, VType t, const uint8_t *bytes)
+{
+    const int n = VSize(t);
+    if (!m_az.Write(va, bytes, n))
+    {
+        Note("Couldn't change " + Hex32(va) +
+                 (m_az.CanWrite() ? ": nothing of the game is there." : ": Windows only lets this program read Azahar."),
+             true);
+        return false;
+    }
+    for (Watch &w : m_watches)
+        if (w.frozen && w.resolved)
+            for (int k = 0; k < n; k++)
+                if (va + k >= w.at && va + k < w.at + VSize(w.type))
+                    w.frozenBytes[va + k - w.at] = bytes[k];
+    Note("Set " + Hex32(va) + " to " + FormatValue(t, Decode(t, bytes)) + " (" + HexOf(t, Decode(t, bytes)) + ")", false);
+    return true;
+}
+
+void App::Freeze(Watch &w, bool on)
+{
+    if (!on)
+    {
+        w.frozen = false;
+        Note("Let go of " + w.name + ": the game can change it again.", false);
+        return;
+    }
+    uint8_t bytes[4];
+    if (!w.resolved || !m_az.Read(w.at, bytes, VSize(w.type)))
+    {
+        Note("Can't freeze " + w.name + ": it can't be read.", true);
+        return;
+    }
+    std::memcpy(w.frozenBytes, bytes, VSize(w.type));
+    w.frozen = true;
+    Note("Froze " + w.name + " at " + FormatValue(w.type, Decode(w.type, bytes)) + ".", false);
+}
+
+void App::Note(const std::string &text, bool bad)
+{
+    m_note = text;
+    m_noteBad = bad;
+    m_noteAt = Ms();
 }
 
 void App::AddPopup()

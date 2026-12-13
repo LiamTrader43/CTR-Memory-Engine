@@ -9,6 +9,8 @@
 #include "scanner.h"
 #include "util.h"
 
+#include "imgui.h"
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -25,6 +27,8 @@ struct Watch
     double last = 0;
     bool haveLast = false;
     uint64_t changedAt = 0;
+    bool frozen = false;                // kept at frozenBytes: written back whenever the game changes it
+    uint8_t frozenBytes[4] = {};
 
     bool IsChain() const { return !offsets.empty(); }
     PointerChain Chain() const { return PointerChain{va, offsets}; }
@@ -57,12 +61,22 @@ struct TestPlan
     uint32_t pointers = 0;              // Find pointers: scan for chains to this address
     int pointerLevels = 2;
     bool waitForGame = true;            // false: take the shot without a game (the empty states)
+    struct Set
+    {
+        uint32_t va;
+        VType type;
+        std::string value;
+    };
+    std::vector<Set> sets;              // --set: values to write once the game is there
+    std::vector<int> freeze;            // --freeze: watches to freeze
+    int edit = -1;                      // --edit: open the value box of this watch
 };
 
 class App
 {
 public:
     void Frame();               // updates and draws one frame
+    void Tick() { Update(); }   // updates without drawing (the window is minimized: frozen values still hold)
     TestPlan test;
     bool TestDone() const { return m_testFrames > 40; }
     std::string TestState() const
@@ -87,6 +101,11 @@ private:
     void ConnectionNotice();
 
     void OpenLine(int watch);
+    bool EditableValue(uint32_t va, VType t, bool have, double value, const ImVec4 &colour, const char *more = nullptr,
+                       bool open = false);
+    bool WriteValue(uint32_t va, VType t, const uint8_t *bytes);
+    void Freeze(Watch &w, bool on);
+    void Note(const std::string &text, bool bad);
     void AddWatch(uint32_t va, VType type, const std::string &name, const std::vector<uint32_t> &offsets = {});
     void LoadWatches();
     void SaveWatches();
@@ -112,6 +131,15 @@ private:
     int m_firstCmp = 0, m_nextCmp = 1;
     char m_valueA[64] = "", m_valueB[64] = "";
     std::string m_searchError;
+
+    // Changing values: the value box open (its ImGui ID, 0: none), and what the last change did.
+    unsigned int m_editId = 0;
+    char m_editText[48] = "";
+    bool m_editFocus = false;
+    std::string m_note;
+    bool m_noteBad = false;
+    uint64_t m_noteAt = 0;
+    bool m_testEdited = false;
 
     // Watch list
     std::vector<Watch> m_watches;
